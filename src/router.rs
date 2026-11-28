@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::llm::{self, Msg};
 
 const CLASSIFY_PROMPT: &str =
-    "Classify the user's NEW message. Reply with exactly three words: LABEL TOPIC CODE.\n\n\
+    "Classify the user's NEW message. Reply with exactly four words: LABEL TOPIC CODE SEARCH.\n\n\
 LABEL is one of:\n\
 casual: greetings, thanks, very short small talk\n\
 social: everyday life, opinions, general chat, simple questions\n\
@@ -23,7 +23,13 @@ Otherwise `nocode`. Naming a programming language or tool does not by itself mak
 request. A question that merely could be solved with code (\"how do I...\", \"why does...\", \
 \"what is...\") is `nocode`; so is asking to explain or review code. Pasting code and asking to fix \
 or change it is `code`.\n\n\
-Example replies: `technical 3 nocode`, `technical new code`, `social 5 nocode`.";
+SEARCH is `search` ONLY if answering well needs current information from the internet that the \
+assistant cannot know: news, today's prices or rates, weather, sports scores, recent events or \
+releases, \"latest\", \"today\", \"now\", \"this week\", or an explicit request to look something up \
+online. Otherwise `nosearch`: stable knowledge, explanations, coding, math, creative writing, \
+personal chat, anything about the conversation itself, and follow-ups that need no new facts.\n\n\
+Example replies: `technical 3 nocode nosearch`, `technical new code nosearch`, \
+`social new nocode search`.";
 
 /// How much of the previous exchange the classifier gets to see (chars per side).
 const PRIOR_CHARS: usize = 200;
@@ -150,6 +156,15 @@ fn parse_code(reply: &str) -> bool {
         .any(|w| w == "code")
 }
 
+/// True only if the reply asks for an internet search. Anything unclear means "no": a search costs
+/// about 10k tokens, and the user is asked before one is run anyway.
+fn parse_search(reply: &str) -> bool {
+    reply
+        .to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .any(|w| w == "search")
+}
+
 pub struct Classification {
     /// casual | social | technical | research
     pub tier: String,
@@ -157,6 +172,8 @@ pub struct Classification {
     pub topic: TopicChoice,
     /// The user explicitly asked for code; otherwise the model must not volunteer any.
     pub wants_code: bool,
+    /// The question needs current information from the internet.
+    pub wants_search: bool,
 }
 
 /// One cheap call decides the tier, the topic, and whether the user explicitly asked for code.
@@ -180,6 +197,7 @@ pub fn classify(
             tier: parse_label(&r).into(),
             topic: parse_topic(&r, &valid, last),
             wants_code: parse_code(&r),
+            wants_search: parse_search(&r),
         },
         Err(e) => {
             eprintln!("classify lỗi ({e}), dùng 'social'");
@@ -187,6 +205,7 @@ pub fn classify(
                 tier: "social".into(),
                 topic: last.map_or(TopicChoice::New, TopicChoice::Existing),
                 wants_code: false,
+                wants_search: false,
             }
         }
     }
@@ -345,6 +364,24 @@ mod tests {
         assert!(!parse_code("???"));
         // whole-word only: "nocode", "decode", "codec" must not count
         assert!(!parse_code("decode codec nocode"));
+    }
+
+    #[test]
+    fn parse_search_needs_the_whole_word() {
+        assert!(parse_search("social new nocode search"));
+        assert!(parse_search("Social NEW `nocode` `SEARCH`."));
+        assert!(!parse_search("technical 3 nocode nosearch"));
+        assert!(!parse_search("research 3 nocode nosearch")); // the label 'research' is not a search
+        assert!(!parse_search("???"));
+        assert_eq!(parse_label("research 3 nocode nosearch"), "research");
+        assert!(parse_search("research 3 nocode search"));
+    }
+
+    #[test]
+    fn prompt_asks_for_four_words_including_search() {
+        let m = build_prompt("x", None, &[]);
+        assert!(m[0].content.contains("LABEL TOPIC CODE SEARCH"));
+        assert!(m[0].content.contains("`nosearch`"));
     }
 
     #[test]

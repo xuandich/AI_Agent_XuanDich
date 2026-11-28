@@ -127,6 +127,15 @@ fn de_entries<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Entry>, D::Error> {
         .collect())
 }
 
+/// A question that needs an internet search, waiting for the user to say yes or no.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PendingSearch {
+    pub text: String,
+    pub tier: String,
+    pub topic: u32,
+    pub wants_code: bool,
+}
+
 /// Old messages of one topic that should be folded into that topic's summary.
 pub struct CompactionJob {
     pub topic: u32,
@@ -154,6 +163,12 @@ pub struct UserData {
     /// Replies per tier this month, for /usage.
     #[serde(default)]
     pub tier_counts: BTreeMap<String, u32>,
+    /// Searches used this month (each costs a lot of tokens, so they are capped).
+    #[serde(default)]
+    pub search_used: u32,
+    /// A question that is waiting for the user's yes/no to an internet search.
+    #[serde(default)]
+    pub pending_search: Option<PendingSearch>,
     /// After a failed compaction: do not try again until this many messages are stored.
     #[serde(default)]
     pub compact_retry_at: usize,
@@ -248,6 +263,7 @@ impl UserData {
         self.topics.clear();
         self.messages.clear();
         self.compact_retry_at = 0;
+        self.pending_search = None;
     }
 
     /// Move pre-topic history (one global summary, untagged messages) into a single topic so
@@ -423,6 +439,7 @@ impl UserData {
         if self.month != m {
             self.month = m;
             self.used = 0;
+            self.search_used = 0;
             self.tier_counts.clear();
         }
     }
@@ -495,8 +512,9 @@ impl Store {
     }
 }
 
-/// "YYYY-MM" for the given Unix time shifted by `tz_hours`, without pulling in a date crate.
-pub fn month_for(unix_secs: i64, tz_hours: i32) -> String {
+/// Calendar date (year, month, day) for the given Unix time shifted by `tz_hours`, without
+/// pulling in a date crate.
+pub fn date_for(unix_secs: i64, tz_hours: i32) -> (i64, u32, u32) {
     let secs = unix_secs + i64::from(tz_hours) * 3600;
     let z = secs.div_euclid(86400) + 719468;
     let era = z.div_euclid(146097);
@@ -505,17 +523,33 @@ pub fn month_for(unix_secs: i64, tz_hours: i32) -> String {
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64
+}
+
+/// "YYYY-MM" for the given Unix time shifted by `tz_hours`.
+pub fn month_for(unix_secs: i64, tz_hours: i32) -> String {
+    let (y, m, _) = date_for(unix_secs, tz_hours);
     format!("{y:04}-{m:02}")
 }
 
+/// Today's date as "D/M/YYYY" in the configured timezone; told to the model, which otherwise
+/// has no idea what day it is and treats months-old search results as news from today.
+pub fn date_text(tz_hours: i32) -> String {
+    let (y, m, d) = date_for(now_secs(), tz_hours);
+    format!("{d}/{m}/{y}")
+}
+
 pub fn month_key(tz_hours: i32) -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
-    month_for(secs, tz_hours)
+    month_for(now_secs(), tz_hours)
 }
 
 #[cfg(test)]
@@ -870,6 +904,37 @@ mod tests {
         assert_eq!(month_for(t, 7), "2026-12"); // already 03:00 on Dec 1 in UTC+7
         assert_eq!(month_for(0, 0), "1970-01");
         assert_eq!(month_for(951_782_400, 0), "2000-02"); // 2000-02-29 (leap day)
+    }
+
+    #[test]
+    fn dates_follow_the_timezone() {
+        let t = 1_796_068_800; // 2026-11-30 20:00:00 UTC
+        assert_eq!(date_for(t, 0), (2026, 11, 30));
+        assert_eq!(date_for(t, 7), (2026, 12, 1));
+        assert_eq!(date_for(0, 0), (1970, 1, 1));
+        assert_eq!(date_for(951_782_400, 0), (2000, 2, 29));
+        assert_eq!(date_for(951_782_400 + 86_400, 0), (2000, 3, 1));
+        assert_eq!(date_for(-1, 0), (1969, 12, 31));
+    }
+
+    #[test]
+    fn search_counter_resets_with_the_month_and_pending_clears_on_reset() {
+        let mut d = UserData {
+            search_used: 4,
+            pending_search: Some(PendingSearch {
+                text: "giá vàng".into(),
+                tier: "social".into(),
+                topic: 1,
+                wants_code: false,
+            }),
+            ..Default::default()
+        };
+        d.reset_conversation();
+        assert!(d.pending_search.is_none());
+        assert_eq!(d.search_used, 4, "the quota survives /reset");
+        d.month = "1999-01".into();
+        d.roll_month(0);
+        assert_eq!(d.search_used, 0);
     }
 
     #[test]

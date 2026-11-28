@@ -27,6 +27,7 @@ Telegram ──long-poll──▶ ai-bot (router) ──▶ phân loại ──�
 
 - Bộ phân loại thấy **danh sách chủ đề hiện có** và **lượt trao đổi gần nhất**. Chỉ với một lượt gọi (Cloudflare, miễn phí), nó trả ba nhãn: loại câu hỏi (tier), **chủ đề** mà tin nhắn thuộc về (số id của một chủ đề đã có, hoặc `new`) và có yêu cầu code hay không. Nhờ vậy câu nối tiếp ngắn ("còn cái thứ hai?") và cả việc quay lại một chủ đề cũ ("quay lại chuyện router…") đều được xếp đúng.
 - **Không tự ý gửi code** (để đỡ tốn token): cùng lượt gọi phân loại còn cho biết người dùng có **yêu cầu code rõ ràng** trong tin này không (viết, sửa, cho ví dụ code, script, câu lệnh cụ thể, hoặc dán code và nhờ sửa). Nếu không, model được dặn chỉ giải thích bằng lời (được nêu tên lệnh hoặc hàm trong câu) và hỏi người dùng có muốn xem code không; nếu model vẫn trả khối code, bot lược bỏ khối đó trước khi gửi. Một câu hỏi chỉ "có thể giải bằng code" ("làm sao…", "tại sao…", "…thế nào?") không được tính là yêu cầu code. Khi không chắc, bot coi là **chưa** yêu cầu; muốn xem code, chỉ cần nhắn "cho mình code".
+- **Tìm kiếm internet (hỏi trước khi tìm):** bộ phân loại còn cho biết câu hỏi có cần **thông tin mới từ internet** không (tin tức, giá cả, thời tiết, "mới nhất", "hôm nay"…). Nếu có, bot **chưa tìm ngay** mà hỏi bạn trước, vì mỗi lần tìm tốn khoảng 10 nghìn token đầu vào: *"Câu này cần thông tin mới… Nhắn **có** để mình tìm, hoặc **không** để mình trả lời bằng kiến thức sẵn có."* Tin nhắn kế tiếp là "có / ok / tìm đi" thì bot tìm, "không / thôi" thì trả lời không tìm, còn nếu là một câu hỏi khác thì câu đang chờ bị bỏ. Chỉ các câu rất ngắn gồm từ đồng ý hoặc từ chối mới được hiểu là trả lời, nên "có nên mua vàng không?" không bị nhầm. Lệnh `/search <câu hỏi>` là bạn đã chủ động yêu cầu nên bot tìm luôn. Bot dùng công cụ tìm kiếm có sẵn của DeepSeek (`deepseek_web_search`, chạy phía server, tắt chế độ suy nghĩ), trả lời kèm tối đa 5 link nguồn, và có trần số lượt mỗi tháng (`web_search.monthly_limit`, mặc định 30); chỉ lượt tìm thật sự đã chạy mới bị tính. Nếu tìm kiếm lỗi, bot trả lời từ kiến thức sẵn có và nói rõ. Mọi lượt gọi đều kèm **ngày hôm nay** để model không lấy tin cũ làm tin mới.
 - Provider **Claude** đã được hỗ trợ sẵn nhưng đang tắt (`"enabled": false`). Tier nào trỏ tới provider đang tắt sẽ tự dùng provider của `social`. Muốn bật lại, đặt `enabled: true`, điền key và đổi `provider` của tier.
 - **Fallback:** nếu provider của một tier bị lỗi, bot thử lại một lần bằng provider của `fallback_tier` (mặc định `casual`, tức Cloudflare miễn phí), miễn là khác provider vừa lỗi.
 
@@ -55,11 +56,12 @@ Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một 
 | Lệnh | Tác dụng |
 |---|---|
 | `/start`, `/help` | Danh sách lệnh |
-| `/usage` | Quota tháng và số câu theo từng loại |
+| `/usage` | Quota tháng, số câu theo từng loại và số lượt tìm kiếm đã dùng |
 | `/topics` | Xem các chủ đề bot đang theo dõi |
 | `/reset` | Xoá lịch sử, các chủ đề và tóm tắt (giữ `facts`) |
 | `/facts` | Xem những gì bot nhớ về bạn |
 | `/forget` | Xoá `facts` |
+| `/search <câu hỏi>` | Tìm trên internet ngay, không hỏi lại (tốn nhiều token) |
 | `/deep <câu hỏi>` | Ép dùng tier `research` (model mạnh nhất) cho câu này, khi bộ phân loại chọn nhầm |
 
 Trong lúc chờ model, bot giữ trạng thái "đang gõ…"; với tier `research` nó còn nhắn trước rằng có thể mất tới một phút. Code trong câu trả lời được hiển thị dạng khối mã (Telegram HTML); nếu Telegram từ chối định dạng, bot gửi lại dạng văn bản thường.
@@ -83,6 +85,7 @@ Sao chép `config.example.json` thành `config.json` và điền thông tin. Fil
 | `backup_interval_secs` | Khoảng cách tối thiểu giữa hai lần đẩy KV của một user (mặc định 60) |
 | `fallback_tier` | Tier dùng để thử lại khi provider chính lỗi (mặc định `casual`) |
 | `timezone_offset_hours` | Lệch múi giờ so với UTC để tính reset quota (Việt Nam: `7`, mặc định `0`) |
+| `web_search` | Tìm kiếm internet bằng DeepSeek: `provider` (provider DeepSeek ở mục `providers`), `model` (mặc định `deepseek-flash`), `monthly_limit` (số lượt mỗi người mỗi tháng, mặc định 30). Bỏ mục này để không bao giờ tìm |
 | `kv` | Cloudflare KV: `account_id`, `namespace_id`, `api_token`. Bỏ mục này để chạy chỉ với dữ liệu local |
 | `providers` | Danh sách provider: `kind` (`openai` hoặc `anthropic`), `base_url`, `api_key`, `enabled` |
 | `tiers` | Gán `provider` và `model` cho `classify`, `casual`, `social`, `technical`, `research`. Có thể thêm `max_tokens` cho từng tier (mặc định 1024 / 1024 / 2048 / 4096 / 8192); model suy luận dùng một phần số này để "suy nghĩ", đặt quá thấp sẽ không ra đáp án |

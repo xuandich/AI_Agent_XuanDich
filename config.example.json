@@ -13,6 +13,11 @@
     "namespace_id": "YOUR_KV_NAMESPACE_ID",
     "api_token": "CF_API_TOKEN_WITH_WORKERS_KV_EDIT"
   },
+  "web_search": {
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "monthly_limit": 30
+  },
   "providers": {
     "cloudflare": {
       "kind": "openai",

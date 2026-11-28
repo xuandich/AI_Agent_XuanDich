@@ -146,9 +146,204 @@ fn parse_anthropic_reply(v: &Value) -> Result<String, String> {
     })
 }
 
+/// A web page that a search answer is based on.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Source {
+    pub title: String,
+    pub url: String,
+}
+
+pub struct SearchReply {
+    pub text: String,
+    pub sources: Vec<Source>,
+    /// How many searches the model actually ran (0 if it answered without searching).
+    pub searches: u32,
+}
+
+/// Chat with DeepSeek's server-side web search (`deepseek_web_search`). Thinking is switched off:
+/// with it on, the model may run up to ~20 searches per question.
+pub fn chat_with_search(
+    p: &Provider,
+    model: &str,
+    msgs: &[Msg],
+    max_tokens: u32,
+) -> Result<SearchReply, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .build();
+    let url = format!("{}/chat/completions", p.base_url.trim_end_matches('/'));
+    let m: Vec<Value> = msgs
+        .iter()
+        .map(|m| json!({"role": m.role, "content": m.content}))
+        .collect();
+    let body = json!({
+        "model": model,
+        "messages": m,
+        "max_tokens": max_tokens,
+        "thinking": {"type": "disabled"},
+        "tools": [{"type": "deepseek_web_search"}],
+    });
+    let v: Value = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {}", p.api_key))
+        .send_json(body)
+        .map_err(http_err)?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let text = parse_openai_reply(&v)?;
+    let (sources, searches) = parse_search_meta(&v);
+    Ok(SearchReply {
+        text,
+        sources,
+        searches,
+    })
+}
+
+const MAX_SOURCES: usize = 5;
+
+/// Add a cited page, cleaned and without duplicates.
+fn push_source(sources: &mut Vec<Source>, url: &str, title: &str) {
+    // some results carry a meaningless "#1" suffix
+    let url = match url.rsplit_once('#') {
+        Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => head,
+        _ => url,
+    };
+    if url.is_empty() || sources.iter().any(|s| s.url == url) {
+        return;
+    }
+    let title = if title.trim().is_empty() {
+        url
+    } else {
+        title.trim()
+    };
+    sources.push(Source {
+        title: title.to_string(),
+        url: url.to_string(),
+    });
+}
+
+/// The citations and the number of searches of a web-search reply.
+fn parse_search_meta(v: &Value) -> (Vec<Source>, u32) {
+    let msg = &v["choices"][0]["message"];
+    let mut sources: Vec<Source> = vec![];
+    for a in msg["annotations"].as_array().into_iter().flatten() {
+        let c = if a["url_citation"].is_object() {
+            &a["url_citation"]
+        } else {
+            a
+        };
+        push_source(
+            &mut sources,
+            c["url"].as_str().unwrap_or(""),
+            c["title"].as_str().unwrap_or(""),
+        );
+    }
+    if sources.is_empty() {
+        for step in msg["server_tool_calls"].as_array().into_iter().flatten() {
+            for call in step["calls"].as_array().into_iter().flatten() {
+                for s in call["sources"].as_array().into_iter().flatten() {
+                    push_source(
+                        &mut sources,
+                        s["url"].as_str().unwrap_or(""),
+                        s["title"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+        }
+    }
+    sources.truncate(MAX_SOURCES);
+    let searches = v["usage"]["server_tool_use"]["tool_search"]
+        .as_u64()
+        .map(|n| n as u32)
+        .unwrap_or_else(|| {
+            msg["server_tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|st| st["calls"].as_array().into_iter().flatten())
+                .filter(|c| matches!(c["kind"].as_str(), Some("search" | "deep_search")))
+                .count() as u32
+        });
+    (sources, searches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search_reply_json() -> Value {
+        json!({
+            "choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant",
+                "content": "Bitcoin khoảng 59.700 USD.",
+                "annotations": [
+                    {"type": "url_citation", "url_citation": {"url": "https://a.example/x#1", "title": "Bài A", "start_index": 0, "end_index": 10}},
+                    {"type": "url_citation", "url_citation": {"url": "https://a.example/x", "title": "Bài A (trùng)", "start_index": 0, "end_index": 10}},
+                    {"type": "url_citation", "url_citation": {"url": "https://b.example/y?q=1#section", "title": "", "start_index": 0, "end_index": 10}}
+                ],
+                "server_tool_calls": [{"index": 0, "calls": [
+                    {"kind": "search", "status": "completed", "sources": [{"type": "url", "url": "https://c.example", "title": "C"}]}
+                ]}]
+            }}],
+            "usage": {"prompt_tokens": 6344, "server_tool_use": {"tool_search": 2, "tool_fetch": 0}}
+        })
+    }
+
+    #[test]
+    fn citations_are_read_cleaned_and_deduplicated() {
+        let (src, n) = parse_search_meta(&search_reply_json());
+        assert_eq!(n, 2);
+        assert_eq!(
+            src,
+            vec![
+                Source {
+                    title: "Bài A".into(),
+                    url: "https://a.example/x".into()
+                },
+                // empty title falls back to the url; a non-numeric #fragment is kept
+                Source {
+                    title: "https://b.example/y?q=1#section".into(),
+                    url: "https://b.example/y?q=1#section".into()
+                },
+            ]
+        );
+        assert_eq!(
+            parse_openai_reply(&search_reply_json()).unwrap(),
+            "Bitcoin khoảng 59.700 USD."
+        );
+    }
+
+    #[test]
+    fn sources_fall_back_to_the_tool_calls_and_are_capped() {
+        let mut v = search_reply_json();
+        v["choices"][0]["message"]["annotations"] = json!([]);
+        let (src, _) = parse_search_meta(&v);
+        assert_eq!(
+            src,
+            vec![Source {
+                title: "C".into(),
+                url: "https://c.example".into()
+            }]
+        );
+        let many: Vec<Value> = (0..20)
+            .map(|i| json!({"type": "url_citation", "url_citation": {"url": format!("https://s{i}.example"), "title": format!("S{i}")}}))
+            .collect();
+        v["choices"][0]["message"]["annotations"] = json!(many);
+        assert_eq!(parse_search_meta(&v).0.len(), MAX_SOURCES);
+    }
+
+    #[test]
+    fn a_reply_without_search_has_no_sources_and_zero_searches() {
+        let v = json!({"choices": [{"finish_reason": "stop", "message": {"content": "Xin chào"}}], "usage": {"prompt_tokens": 10}});
+        assert_eq!(parse_search_meta(&v), (vec![], 0));
+    }
+
+    #[test]
+    fn search_count_falls_back_to_counting_search_calls() {
+        let mut v = search_reply_json();
+        v["usage"] = json!({});
+        assert_eq!(parse_search_meta(&v).1, 1);
+    }
 
     fn oa(content: Value, finish: &str) -> Value {
         json!({"choices":[{"message":{"content":content},"finish_reason":finish}]})
