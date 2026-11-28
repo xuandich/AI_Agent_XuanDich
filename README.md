@@ -56,7 +56,7 @@ Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một 
 | Lệnh | Tác dụng |
 |---|---|
 | `/start`, `/help` | Danh sách lệnh |
-| `/usage` | Quota tháng, số câu theo từng loại và số lượt tìm kiếm đã dùng |
+| `/usage` | Quota tháng, số câu theo từng loại, số lượt tìm kiếm đã dùng và neuron Cloudflare đã dùng hôm nay (cần token có quyền Account Analytics: Read) |
 | `/topics` | Xem các chủ đề bot đang theo dõi |
 | `/reset` | Xoá lịch sử, các chủ đề và tóm tắt (giữ `facts`) |
 | `/facts` | Xem những gì bot nhớ về bạn |

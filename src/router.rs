@@ -4,7 +4,8 @@ use crate::llm::{self, Msg};
 const CLASSIFY_PROMPT: &str =
     "Classify the user's NEW message. Reply with exactly four words: LABEL TOPIC CODE SEARCH.\n\n\
 LABEL is one of:\n\
-casual: greetings, thanks, very short small talk\n\
+casual: greetings, thanks, very short small talk, and questions about the assistant itself \
+(who or what are you, what can you do, your name)\n\
 social: everyday life, opinions, general chat, simple questions\n\
 technical: code, debugging, sysadmin, networking, math\n\
 research: deep analysis, long reasoning, comparisons, multi-step research\n\
@@ -394,5 +395,35 @@ mod tests {
         assert_eq!(parse_label(r), "social");
         assert_eq!(parse_topic(r, &[3], Some(3)), TopicChoice::New);
         assert!(!parse_code(r));
+    }
+
+    /// Live check of the labels: `cargo test live_labels -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_labels() {
+        let cfg = Config::load("config.json").expect("config.json");
+        let cases = [
+            ("bạn là ai? hay là cái gì?", "casual"),
+            ("mày tên gì", "casual"),
+            ("bạn làm được những gì?", "casual"),
+            ("hi", "casual"),
+            ("cảm ơn nha", "casual"),
+            ("thủ đô của Pháp là gì?", "social"),
+            ("nên ăn gì để giảm cân?", "social"),
+            ("cài OpenWrt trên router thế nào?", "technical"),
+            (
+                "so sánh sâu kinh tế Mỹ và Trung Quốc 10 năm tới",
+                "research",
+            ),
+        ];
+        let mut bad = 0;
+        for (q, want) in cases {
+            let c = classify(&cfg, q, None, &[]);
+            println!("{q:55} -> {} (muốn {want})", c.tier);
+            if c.tier != want {
+                bad += 1;
+            }
+        }
+        println!("sai: {bad}/{}", cases.len());
     }
 }

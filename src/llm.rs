@@ -17,7 +17,23 @@ impl Msg {
     }
 }
 
+/// Tokens the provider billed for one call (0 if it did not report them).
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+}
+
 pub fn chat(p: &Provider, model: &str, msgs: &[Msg], max_tokens: u32) -> Result<String, String> {
+    chat_usage(p, model, msgs, max_tokens).map(|(t, _)| t)
+}
+
+pub fn chat_usage(
+    p: &Provider,
+    model: &str,
+    msgs: &[Msg],
+    max_tokens: u32,
+) -> Result<(String, Usage), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(90))
         .build();
@@ -47,7 +63,7 @@ fn openai(
     model: &str,
     msgs: &[Msg],
     max_tokens: u32,
-) -> Result<String, String> {
+) -> Result<(String, Usage), String> {
     let url = format!("{}/chat/completions", p.base_url.trim_end_matches('/'));
     let m: Vec<Value> = msgs
         .iter()
@@ -61,7 +77,14 @@ fn openai(
         .map_err(http_err)?
         .into_json()
         .map_err(|e| e.to_string())?;
-    parse_openai_reply(&v)
+    Ok((parse_openai_reply(&v)?, openai_usage(&v)))
+}
+
+fn openai_usage(v: &Value) -> Usage {
+    Usage {
+        input: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+        output: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+    }
 }
 
 /// Ready for when Claude is switched on (provider "enabled": true). Not used by default.
@@ -71,7 +94,7 @@ fn anthropic(
     model: &str,
     msgs: &[Msg],
     max_tokens: u32,
-) -> Result<String, String> {
+) -> Result<(String, Usage), String> {
     let url = format!("{}/v1/messages", p.base_url.trim_end_matches('/'));
     let system: Vec<&str> = msgs
         .iter()
@@ -92,7 +115,11 @@ fn anthropic(
         .map_err(http_err)?
         .into_json()
         .map_err(|e| e.to_string())?;
-    parse_anthropic_reply(&v)
+    let usage = Usage {
+        input: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
+        output: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
+    };
+    Ok((parse_anthropic_reply(&v)?, usage))
 }
 
 const TRUNCATED_NOTE: &str = "\n\n[…câu trả lời bị cắt vì chạm giới hạn độ dài]";
@@ -158,6 +185,9 @@ pub struct SearchReply {
     pub sources: Vec<Source>,
     /// How many searches the model actually ran (0 if it answered without searching).
     pub searches: u32,
+    pub usage: Usage,
+    /// The model that actually answered (may be the fallback).
+    pub model: String,
 }
 
 /// Chat with DeepSeek's server-side web search (`deepseek_web_search`). Thinking is switched off:
@@ -196,6 +226,8 @@ pub fn chat_with_search(
         text,
         sources,
         searches,
+        usage: openai_usage(&v),
+        model: model.to_string(),
     })
 }
 

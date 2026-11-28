@@ -1,4 +1,5 @@
 mod backup;
+mod cfusage;
 mod config;
 mod format;
 mod kv;
@@ -301,7 +302,16 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     let mut forced_search = false;
     match cmd.as_str() {
         "/start" | "/help" => return tg.send(chat_id, HELP),
-        "/usage" => return tg.send(chat_id, &usage_text(&data, cfg.monthly_quota, search_limit)),
+        "/usage" => {
+            let mut t = usage_text(&data, cfg.monthly_quota, search_limit);
+            if let Some(kv) = &cfg.kv {
+                match cloudflare_line(kv) {
+                    Ok(line) => t.push_str(&format!("\n{line}")),
+                    Err(e) => eprintln!("đọc neuron Cloudflare lỗi: {e}"),
+                }
+            }
+            return tg.send(chat_id, &t);
+        }
         "/facts" => return tg.send(chat_id, &facts_text(&data.facts)),
         "/topics" => return tg.send(chat_id, &topics_text(&data)),
         "/forget" => {
@@ -451,12 +461,31 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     respond(app, chat_id, data, plan)
 }
 
-fn plain_reply(text: String) -> llm::SearchReply {
+fn cloudflare_line(kv: &config::Kv) -> Result<String, String> {
+    cfusage::neurons_today(kv).map(cfusage::usage_line)
+}
+
+fn plain_reply((text, usage, model): (String, llm::Usage, String)) -> llm::SearchReply {
     llm::SearchReply {
         text,
         sources: vec![],
         searches: 0,
+        usage,
+        model,
     }
+}
+
+const FOOTER_RULE: &str = "=================================";
+
+/// Footer line: which model answered and how many tokens the call used.
+fn usage_line(model: &str, u: llm::Usage) -> String {
+    if u.input + u.output == 0 {
+        return format!("\n\n{FOOTER_RULE}\n— {model}");
+    }
+    format!(
+        "\n\n{FOOTER_RULE}\n— {model} · {} vào + {} ra token",
+        u.input, u.output
+    )
 }
 
 /// Build the prompt for a decided question, call the model (with web search if the user agreed),
@@ -534,6 +563,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
             if let Some(n) = &note {
                 out.push_str(&format!("\n\n{n}"));
             }
+            out.push_str(&usage_line(&r.model, r.usage));
             tg.send(chat_id, &out);
             if plan.search {
                 eprintln!(
@@ -569,14 +599,21 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
 }
 
 /// Call the tier's model; if its provider fails, retry once on the fallback provider.
-fn ask(cfg: &Config, tier: &str, msgs: &[Msg], max_tokens: u32) -> Result<String, String> {
+fn ask(
+    cfg: &Config,
+    tier: &str,
+    msgs: &[Msg],
+    max_tokens: u32,
+) -> Result<(String, llm::Usage, String), String> {
     let (p, model) = cfg.resolve(tier);
-    match llm::chat(p, model, msgs, max_tokens) {
-        Ok(r) => Ok(r),
+    match llm::chat_usage(p, model, msgs, max_tokens) {
+        Ok((t, u)) => Ok((t, u, model.to_string())),
         Err(e) => match cfg.fallback_for(tier, p) {
             Some((fp, fm)) => {
                 eprintln!("{model} lỗi ({e}), thử lại bằng model dự phòng {fm}");
-                llm::chat(fp, fm, msgs, max_tokens).map_err(|e2| format!("{e}; dự phòng: {e2}"))
+                llm::chat_usage(fp, fm, msgs, max_tokens)
+                    .map(|(t, u)| (t, u, fm.to_string()))
+                    .map_err(|e2| format!("{e}; dự phòng: {e2}"))
             }
             None => Err(e),
         },
@@ -867,6 +904,22 @@ fn compact(cfg: &Config, data: &mut UserData) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn usage_line_shows_model_and_tokens() {
+        let u = llm::Usage {
+            input: 120,
+            output: 30,
+        };
+        assert_eq!(
+            usage_line("deepseek-chat", u),
+            "\n\n=================================\n— deepseek-chat · 120 vào + 30 ra token"
+        );
+        assert_eq!(
+            usage_line("m", llm::Usage::default()),
+            "\n\n=================================\n— m"
+        );
+    }
+
     use super::*;
 
     fn two_topic_data() -> (UserData, u32, u32) {
