@@ -1,0 +1,164 @@
+# AI_Agent_XuanDich
+
+Bot Telegram viết bằng Rust, chạy trên router **Linksys WRT1200AC (OpenWrt)**. Bot không chạy model cục bộ: mọi câu hỏi được phân loại rồi gửi tới LLM qua API, tiết kiệm chi phí bằng cách dùng model rẻ hoặc miễn phí cho câu đơn giản.
+
+- Binary tĩnh khoảng 1,4 MB (ARMv7 musl), chỉ dùng thư viện blocking `ureq`, không có `tokio`.
+- Không cần mở port: bot gọi ra ngoài `api.telegram.org` bằng long-polling.
+- Dữ liệu hội thoại nằm trong RAM của router và được sao lưu lên Cloudflare KV.
+
+## Kiến trúc
+
+```
+Telegram ──long-poll──▶ ai-bot (router) ──▶ phân loại ──▶ LLM API ──▶ trả lời
+                            │
+                            ├─ lịch sử theo user:  /tmp/ai-bot/<chat_id>/history.json (RAM)
+                            └─ sao lưu bền:        Cloudflare KV (tự khôi phục khi khởi động)
+```
+
+### Định tuyến (cascade)
+
+| Tier | Dùng cho | Mặc định |
+|---|---|---|
+| `classify` | Phân loại mỗi tin nhắn, tóm tắt lịch sử | Cloudflare `@cf/openai/gpt-oss-20b` |
+| `casual` | Chào hỏi, câu ngắn | Cloudflare `gpt-oss-20b` |
+| `social` | Đời sống, trò chuyện | DeepSeek `deepseek-chat` |
+| `technical` | Code, debug, mạng | DeepSeek `deepseek-chat` |
+| `research` | Phân tích sâu | DeepSeek `deepseek-reasoner` |
+
+- Bộ phân loại thấy **danh sách chủ đề hiện có** và **lượt trao đổi gần nhất**. Chỉ với một lượt gọi (Cloudflare, miễn phí), nó trả ba nhãn: loại câu hỏi (tier), **chủ đề** mà tin nhắn thuộc về (số id của một chủ đề đã có, hoặc `new`) và có yêu cầu code hay không. Nhờ vậy câu nối tiếp ngắn ("còn cái thứ hai?") và cả việc quay lại một chủ đề cũ ("quay lại chuyện router…") đều được xếp đúng.
+- **Không tự ý gửi code** (để đỡ tốn token): cùng lượt gọi phân loại còn cho biết người dùng có **yêu cầu code rõ ràng** trong tin này không (viết, sửa, cho ví dụ code, script, câu lệnh cụ thể, hoặc dán code và nhờ sửa). Nếu không, model được dặn chỉ giải thích bằng lời (được nêu tên lệnh hoặc hàm trong câu) và hỏi người dùng có muốn xem code không; nếu model vẫn trả khối code, bot lược bỏ khối đó trước khi gửi. Một câu hỏi chỉ "có thể giải bằng code" ("làm sao…", "tại sao…", "…thế nào?") không được tính là yêu cầu code. Khi không chắc, bot coi là **chưa** yêu cầu; muốn xem code, chỉ cần nhắn "cho mình code".
+- Provider **Claude** đã được hỗ trợ sẵn nhưng đang tắt (`"enabled": false`). Tier nào trỏ tới provider đang tắt sẽ tự dùng provider của `social`. Muốn bật lại, đặt `enabled: true`, điền key và đổi `provider` của tier.
+- **Fallback:** nếu provider của một tier bị lỗi, bot thử lại một lần bằng provider của `fallback_tier` (mặc định `casual`, tức Cloudflare miễn phí), miễn là khác provider vừa lỗi.
+
+### Bộ nhớ hội thoại
+
+Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một cái tên và một tóm tắt riêng; mỗi tin nhắn được gắn vào một chủ đề. Mỗi lượt gửi cho LLM gồm: **sự thật đã nhớ về bạn** + **tóm tắt của đúng chủ đề đó** + **các tin gần nhất của chủ đề đó** + câu hỏi mới. Nếu lượt trao đổi gần nhất thuộc chủ đề khác, nó vẫn được gửi kèm (2 tin) làm lưới an toàn phòng khi chọn chủ đề sai. Nhờ vậy tin của chủ đề khác không làm nhiễu, và kích thước phần gửi đi có giới hạn cứng:
+
+| Thành phần | Giới hạn |
+|---|---|
+| Tin gần nhất của chủ đề | 4 (casual), 6 (social), 10 (technical, research); mỗi tin tối đa 2.000 ký tự |
+| Chủ đề | tối đa 8; chủ đề lâu không dùng nhất bị loại |
+| Sự thật về người dùng (`facts`) | tối đa 30 mục, chỉ thêm mới (xoá bằng `/forget`) |
+| Tóm tắt mỗi chủ đề | khoảng 100 từ |
+| Lịch sử lưu trên máy | tối đa 60 tin, mỗi tin tối đa 4.000 ký tự |
+
+- **Hạn chế chủ đề na ná nhau:** bộ phân loại được dặn chọn chủ đề có sẵn khi còn nghi ngờ, chỉ nói `new` khi rõ ràng khác mọi chủ đề đã có. Nếu vẫn nói `new`, bot so tên chủ đề mới với các chủ đề cũ (so từ khoá chung, bỏ từ thừa như "làm sao", "thế nào"; cần chung ít nhất 2 từ và ít nhất 60% tổng số từ khoá) và dùng lại chủ đề cũ nếu giống rõ ràng. Lần nén đầu tiên, model đặt lại tên ngắn gọn cho chủ đề để lần phân loại sau dễ khớp hơn. Câu chào và nói chuyện phiếm (`casual`) không bao giờ tạo chủ đề mới.
+- Khi lưu đủ 20 tin, các tin cũ được gộp vào bộ nhớ dài hạn bằng model `classify`, **mỗi chủ đề một lượt gọi**: sự thật **mới** về người dùng (tên, thiết bị, sở thích rõ ràng) vào `facts`, còn dự án, quyết định, việc dang dở vào tóm tắt của chủ đề. Các lượt `casual` và lượt gọi lỗi được bỏ qua khi tóm tắt.
+- Nếu việc nén của một chủ đề lỗi, các tin cũ của chủ đề đó được **giữ lại** để thử lại sau vài tin nữa (không thử mỗi tin), các chủ đề khác vẫn được nén bình thường. Nếu vẫn lỗi cho tới khi chạm giới hạn 60 tin thì các tin cũ nhất bị loại.
+- Dữ liệu từ phiên bản trước (một tóm tắt chung) được tự động chuyển thành một chủ đề tên "Hội thoại trước đây".
+- Khi một lượt gọi LLM lỗi, câu hỏi vẫn được lưu để "thử lại đi" có ngữ cảnh.
+- Mọi thay đổi được đẩy lên **Cloudflare KV** theo kiểu debounce: tối đa một lần mỗi `backup_interval_secs` (mặc định 60 giây) cho mỗi user. Khi nhận SIGTERM, bot đẩy nốt phần chưa gửi trước khi thoát.
+- Khi khởi động, user nào chưa có file local sẽ được khôi phục từ KV. Nếu mạng chưa sẵn sàng (router vừa boot), bot thử lại tối đa khoảng 5 phút trước khi nhận tin.
+
+### Lệnh
+
+| Lệnh | Tác dụng |
+|---|---|
+| `/start`, `/help` | Danh sách lệnh |
+| `/usage` | Quota tháng và số câu theo từng loại |
+| `/topics` | Xem các chủ đề bot đang theo dõi |
+| `/reset` | Xoá lịch sử, các chủ đề và tóm tắt (giữ `facts`) |
+| `/facts` | Xem những gì bot nhớ về bạn |
+| `/forget` | Xoá `facts` |
+| `/deep <câu hỏi>` | Ép dùng tier `research` (model mạnh nhất) cho câu này, khi bộ phân loại chọn nhầm |
+
+Trong lúc chờ model, bot giữ trạng thái "đang gõ…"; với tier `research` nó còn nhắn trước rằng có thể mất tới một phút. Code trong câu trả lời được hiển thị dạng khối mã (Telegram HTML); nếu Telegram từ chối định dạng, bot gửi lại dạng văn bản thường.
+
+### Đa người dùng
+
+- Chỉ các `chat_id` trong `allowed_chat_ids` được trả lời; tin của người khác bị bỏ qua.
+- Mỗi user có một thread xử lý riêng: một lượt gọi LLM chậm của người này không làm người khác phải chờ, còn tin của cùng một người vẫn được xử lý đúng thứ tự.
+- Quota theo tháng cho từng user (`monthly_quota`); thời điểm reset tính theo `timezone_offset_hours`.
+
+## Cấu hình
+
+Sao chép `config.example.json` thành `config.json` và điền thông tin. File này chứa khóa API nên đã nằm trong `.gitignore`; trên router hãy đặt quyền `600`.
+
+| Khóa | Ý nghĩa |
+|---|---|
+| `telegram_token` | Token từ [@BotFather](https://t.me/BotFather) |
+| `allowed_chat_ids` | Danh sách `chat_id` được phép dùng (lấy bằng [@userinfobot](https://t.me/userinfobot)) |
+| `data_dir` | Thư mục lưu lịch sử. Trên router nên là `/tmp/ai-bot` (RAM) để không hao flash |
+| `monthly_quota` | Số câu tối đa mỗi user mỗi tháng (mặc định 500) |
+| `backup_interval_secs` | Khoảng cách tối thiểu giữa hai lần đẩy KV của một user (mặc định 60) |
+| `fallback_tier` | Tier dùng để thử lại khi provider chính lỗi (mặc định `casual`) |
+| `timezone_offset_hours` | Lệch múi giờ so với UTC để tính reset quota (Việt Nam: `7`, mặc định `0`) |
+| `kv` | Cloudflare KV: `account_id`, `namespace_id`, `api_token`. Bỏ mục này để chạy chỉ với dữ liệu local |
+| `providers` | Danh sách provider: `kind` (`openai` hoặc `anthropic`), `base_url`, `api_key`, `enabled` |
+| `tiers` | Gán `provider` và `model` cho `classify`, `casual`, `social`, `technical`, `research`. Có thể thêm `max_tokens` cho từng tier (mặc định 1024 / 1024 / 2048 / 4096 / 8192); model suy luận dùng một phần số này để "suy nghĩ", đặt quá thấp sẽ không ra đáp án |
+
+### Chuẩn bị tài khoản
+
+1. **Telegram:** tạo bot bằng `/newbot` với @BotFather, lấy token.
+2. **Cloudflare:** lấy Account ID; tạo một KV namespace (Storage & Databases → KV); tạo API token (My Profile → API Tokens → Custom Token) với quyền `Account · Workers AI · Edit` và `Account · Workers KV Storage · Edit`.
+3. **DeepSeek:** tạo API key tại platform.deepseek.com (có thể cần nạp tiền).
+
+## Chạy trên máy phát triển
+
+```sh
+cargo test
+cargo run --release -- config.json
+```
+
+Yêu cầu Rust stable. Chỉ chạy **một** bản bot cho mỗi token Telegram, nếu không `getUpdates` sẽ xung đột.
+
+## Build cho router
+
+Cross-compile sang `armv7-unknown-linux-musleabihf` bằng [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) (Zig làm linker và C compiler cho `ring`):
+
+```sh
+rustup target add armv7-unknown-linux-musleabihf
+pip install ziglang && cargo install cargo-zigbuild --locked
+cargo zigbuild --release --target armv7-unknown-linux-musleabihf
+# -> target/armv7-unknown-linux-musleabihf/release/ai-bot
+```
+
+## Deploy lên router
+
+Router cần truy cập SSH. Từ máy phát triển (đã có `config.json`):
+
+```sh
+deploy/deploy.sh root@192.168.1.1
+```
+
+Script sẽ build, tạo bản cấu hình cho router với `data_dir=/tmp/ai-bot`, copy binary, config và init script (`/etc/init.d/ai-bot`) qua `scp`, thêm các file vào `/etc/sysupgrade.conf` để sống sót qua nâng cấp firmware, rồi bật và chạy dịch vụ dưới `procd` (tự khởi động lại khi lỗi).
+
+```sh
+logread -e ai-bot           # xem log
+/etc/init.d/ai-bot restart  # khởi động lại
+```
+
+Vì flash của WRT1200AC nhỏ, dữ liệu hội thoại nằm trong RAM; sau khi reboot bot khôi phục từ KV. Phần chưa kịp sao lưu (tối đa khoảng một khoảng debounce) có thể mất nếu router mất điện đột ngột.
+
+## Cấu trúc mã nguồn
+
+| File | Vai trò |
+|---|---|
+| `src/main.rs` | Vòng lặp long-poll, thread cho từng user, fallback, tắt an toàn |
+| `src/router.rs` | Phân loại tin nhắn (kèm ngữ cảnh gần nhất) |
+| `src/llm.rs` | Client cho API kiểu OpenAI (DeepSeek, Cloudflare) và Anthropic |
+| `src/store.rs` | Lịch sử theo user, facts, tóm tắt cuốn chiếu, offset Telegram |
+| `src/backup.rs` | Lập lịch debounce cho việc sao lưu |
+| `src/kv.rs` | Đọc/ghi Cloudflare KV |
+| `src/telegram.rs` | Client Telegram (token được che khỏi log, trạng thái "đang gõ") |
+| `src/format.rs` | Chuyển Markdown của model sang HTML Telegram, chia tin dài |
+| `src/config.rs` | Cấu hình, kiểm tra hợp lệ, chọn provider và fallback |
+| `deploy/` | Init script procd và script deploy |
+
+## Bảo mật
+
+- `config.json` chứa khóa thật: không commit, đặt quyền `600`. Nên dùng token Cloudflare với quyền tối thiểu.
+- Token Telegram được che khỏi các thông báo lỗi trong log.
+- Nếu nghi ngờ một khóa bị lộ, hãy thu hồi (revoke/roll) ngay trên dịch vụ tương ứng.
+
+## Giới hạn hiện tại
+
+- Chưa có tìm kiếm theo ngữ nghĩa (vector): bộ nhớ dài hạn chỉ là `facts` cộng tóm tắt ngắn của từng chủ đề, nên chi tiết chính xác của cuộc trò chuyện cũ không được giữ lại.
+- Việc chọn chủ đề phụ thuộc vào model phân loại nhỏ; có thể chọn nhầm (đã có lượt trao đổi gần nhất làm lưới an toàn) hoặc tách một chủ đề thành hai. `/topics` để xem, `/reset` để bắt đầu lại.
+- Bot là chatbot, chưa có công cụ để thao tác trên router.
+- Provider Claude chưa được thử với khóa thật.
+- Tin nhắn đang được xử lý mà bot bị tắt đột ngột có thể bị bỏ qua (giao nhận tối đa một lần để không trả lời trùng).
+
+## Giấy phép
+
+[MIT](LICENSE)

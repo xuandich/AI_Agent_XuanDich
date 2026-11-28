@@ -5,6 +5,9 @@
   ],
   "data_dir": "./data",
   "monthly_quota": 500,
+  "backup_interval_secs": 60,
+  "fallback_tier": "casual",
+  "timezone_offset_hours": 7,
   "kv": {
     "account_id": "YOUR_ACCOUNT_ID",
     "namespace_id": "YOUR_KV_NAMESPACE_ID",
@@ -47,7 +50,8 @@
     },
     "research": {
       "provider": "deepseek",
-      "model": "deepseek-reasoner"
+      "model": "deepseek-reasoner",
+      "max_tokens": 8192
     }
   }
 }

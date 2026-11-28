@@ -17,7 +17,9 @@ fn key_for(chat_id: i64) -> String {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build()
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build()
 }
 
 pub fn put(kv: &Kv, chat_id: i64, json: &str) -> Result<(), String> {

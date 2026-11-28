@@ -1,5 +1,6 @@
 mod backup;
 mod config;
+mod format;
 mod kv;
 mod llm;
 mod router;
@@ -9,14 +10,45 @@ mod telegram;
 use backup::Debouncer;
 use config::Config;
 use llm::Msg;
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 use store::{Store, UserData};
 use telegram::Telegram;
 
 const SYSTEM_PROMPT: &str = "Bạn là trợ lý AI chạy trên router của người dùng, trả lời ngắn gọn, \
 rõ ràng, bằng ngôn ngữ người dùng đang dùng.";
 
+/// Appended to the system prompt when the user did NOT ask for code (the default).
+const NO_CODE_RULE: &str = "Quy tắc về mã nguồn: người dùng CHƯA yêu cầu code, nên TUYỆT ĐỐI không \
+đưa khối code, đoạn mã hay script. Hãy giải thích ngắn gọn bằng lời cách làm (có thể nêu tên lệnh \
+hoặc hàm ngay trong câu). Nếu hữu ích, kết thúc bằng một câu ngắn hỏi người dùng có muốn xem code không.";
+
+/// Appended when the user explicitly asked for code.
+const CODE_RULE: &str = "Người dùng đã yêu cầu code: đưa đúng phần code cần thiết, gọn, kèm giải \
+thích tối thiểu, không viết thêm thứ họ không hỏi.";
+
+/// State shared by the polling loop, the per-user workers and the shutdown handler.
+struct App {
+    cfg: Config,
+    store: Store,
+    tg: Telegram,
+    deb: Mutex<Debouncer>,
+}
+
+impl App {
+    fn mark_dirty(&self, chat_id: i64) {
+        self.deb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark(chat_id);
+    }
+}
+
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| "config.json".into());
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "config.json".into());
     let cfg = match Config::load(&path) {
         Ok(c) => c,
         Err(e) => {
@@ -24,61 +56,183 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let tg = Telegram::new(&cfg.telegram_token);
-    let store = Store::new(&cfg.data_dir);
-    eprintln!("ai-bot khởi động, {} user trong whitelist", cfg.allowed_chat_ids.len());
-    restore_from_kv(&cfg, &store);
+    let app = Arc::new(App {
+        tg: Telegram::new(&cfg.telegram_token),
+        store: Store::new(&cfg.data_dir),
+        deb: Mutex::new(Debouncer::new(Duration::from_secs(
+            cfg.backup_interval_secs,
+        ))),
+        cfg,
+    });
+    eprintln!(
+        "ai-bot khởi động, {} user trong whitelist",
+        app.cfg.allowed_chat_ids.len()
+    );
+    restore_from_kv(&app.cfg, &app.store);
+    install_shutdown_handler(app.clone());
 
-    let mut deb = Debouncer::new(std::time::Duration::from_secs(cfg.backup_interval_secs));
-    let (fail_tx, fail_rx) = std::sync::mpsc::channel::<i64>();
+    let (fail_tx, fail_rx) = mpsc::channel::<i64>();
+    // One worker thread per user: users never block each other, while each user's own
+    // messages are still handled strictly in order.
+    let mut workers: HashMap<i64, mpsc::Sender<String>> = HashMap::new();
+    let mut offset = app.store.load_offset();
 
-    let mut offset = 0i64;
     loop {
         // Retry failed uploads, then flush whatever is due (runs at least every ~30s poll).
         while let Ok(id) = fail_rx.try_recv() {
-            deb.mark(id);
+            app.mark_dirty(id);
         }
-        flush_backups(&cfg, &store, &mut deb, &fail_tx);
+        flush_backups(&app, &fail_tx);
 
-        let updates = match tg.get_updates(offset) {
+        let updates = match app.tg.get_updates(offset) {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("getUpdates lỗi: {e}");
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
         };
+        let before = offset;
         for u in updates {
             offset = u.id + 1;
             if u.chat_id == 0 || u.text.is_empty() {
                 continue;
             }
             // Access control: silently ignore anyone not whitelisted
-            if !cfg.allowed_chat_ids.contains(&u.chat_id) {
+            if !app.cfg.allowed_chat_ids.contains(&u.chat_id) {
                 eprintln!("bỏ qua chat_id không có trong whitelist: {}", u.chat_id);
                 continue;
             }
-            handle(&cfg, &store, &tg, &mut deb, u.chat_id, &u.text);
+            let tx = workers
+                .entry(u.chat_id)
+                .or_insert_with(|| spawn_worker(app.clone(), u.chat_id));
+            if tx.send(u.text).is_err() {
+                eprintln!("worker của {} đã dừng", u.chat_id);
+            }
+        }
+        // At-most-once delivery: the offset is saved once messages are handed to a worker, so
+        // a restart never answers the same message twice (a crash mid-answer drops it instead).
+        if offset != before {
+            app.store.save_offset(offset);
         }
     }
 }
 
-fn handle(cfg: &Config, store: &Store, tg: &Telegram, deb: &mut Debouncer, chat_id: i64, text: &str) {
-    let mut data = store.load(chat_id);
-    data.roll_month();
+fn spawn_worker(app: Arc<App>, chat_id: i64) -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for text in rx {
+            handle(&app, chat_id, &text);
+        }
+    });
+    tx
+}
 
-    match text.trim() {
-        "/start" => return tg.send(chat_id, "Xin chào! Cứ nhắn tin để trò chuyện. /usage xem quota, /reset xoá lịch sử."),
-        "/usage" => {
-            return tg.send(chat_id, &format!("Tháng {}: {}/{} câu", data.month, data.used, cfg.monthly_quota));
+const HELP: &str = "Cứ nhắn tin để trò chuyện.\n\
+/usage – xem quota tháng\n\
+/reset – xoá lịch sử hội thoại (giữ những gì đã nhớ về bạn)\n\
+/facts – xem những gì bot nhớ về bạn\n\
+/topics – xem các chủ đề bot đang theo dõi\n\
+/forget – xoá những gì bot nhớ về bạn\n\
+/deep <câu hỏi> – dùng model mạnh nhất cho câu này";
+
+/// "/deep@bot câu hỏi" -> ("/deep", "câu hỏi"); anything not starting with '/' -> ("", text).
+fn parse_command(text: &str) -> (String, &str) {
+    let t = text.trim();
+    if !t.starts_with('/') {
+        return (String::new(), t);
+    }
+    let (head, rest) = match t.split_once(char::is_whitespace) {
+        Some((h, r)) => (h, r.trim()),
+        None => (t, ""),
+    };
+    (
+        head.split('@').next().unwrap_or(head).to_ascii_lowercase(),
+        rest,
+    )
+}
+
+fn usage_text(data: &UserData, quota: u32) -> String {
+    let mut s = format!("Tháng {}: {}/{} câu", data.month, data.used, quota);
+    if !data.tier_counts.is_empty() {
+        let parts: Vec<String> = data
+            .tier_counts
+            .iter()
+            .map(|(t, n)| format!("{t} {n}"))
+            .collect();
+        s.push_str(&format!("\nTheo loại: {}", parts.join(" · ")));
+    }
+    s
+}
+
+fn facts_text(facts: &[String]) -> String {
+    if facts.is_empty() {
+        "Mình chưa nhớ điều gì riêng về bạn.".to_string()
+    } else {
+        let lines: Vec<String> = facts.iter().map(|f| format!("- {f}")).collect();
+        format!("Mình đang nhớ về bạn:\n{}", lines.join("\n"))
+    }
+}
+
+fn persist(app: &App, chat_id: i64, data: &UserData) {
+    match app.store.save(chat_id, data) {
+        // Every saved change (messages, summary, facts, quota counters) is queued for KV;
+        // the debouncer rate-limits the actual uploads.
+        Ok(()) => app.mark_dirty(chat_id),
+        Err(e) => eprintln!("lưu history lỗi: {e}"),
+    }
+}
+
+fn topics_text(data: &UserData) -> String {
+    if data.topics.is_empty() {
+        return "Chưa có chủ đề nào.".to_string();
+    }
+    let lines: Vec<String> = data
+        .topic_refs()
+        .iter()
+        .map(|(id, title)| {
+            let has = data.topic(*id).is_some_and(|t| !t.summary.is_empty());
+            format!("#{id} {title}{}", if has { " (đã có tóm tắt)" } else { "" })
+        })
+        .collect();
+    format!("Các chủ đề đang theo dõi:\n{}", lines.join("\n"))
+}
+
+fn handle(app: &App, chat_id: i64, text: &str) {
+    let (cfg, store, tg) = (&app.cfg, &app.store, &app.tg);
+    let mut data = store.load(chat_id);
+    data.roll_month(cfg.timezone_offset_hours);
+
+    let (cmd, args) = parse_command(text);
+    let mut text = text;
+    let mut forced_tier: Option<&str> = None;
+    match cmd.as_str() {
+        "/start" | "/help" => return tg.send(chat_id, HELP),
+        "/usage" => return tg.send(chat_id, &usage_text(&data, cfg.monthly_quota)),
+        "/facts" => return tg.send(chat_id, &facts_text(&data.facts)),
+        "/topics" => return tg.send(chat_id, &topics_text(&data)),
+        "/forget" => {
+            data.facts.clear();
+            persist(app, chat_id, &data);
+            return tg.send(chat_id, "Đã xoá những gì mình nhớ về bạn.");
         }
         "/reset" => {
-            let used = data.used;
-            let month = data.month.clone();
-            data = UserData { used, month, ..Default::default() };
-            let _ = store.save(chat_id, &data);
-            deb.mark(chat_id);
-            return tg.send(chat_id, "Đã xoá lịch sử hội thoại.");
+            data.reset_conversation();
+            persist(app, chat_id, &data);
+            return tg.send(
+                chat_id,
+                "Đã xoá lịch sử và các chủ đề (những gì đã nhớ về bạn vẫn còn, dùng /forget để xoá).",
+            );
+        }
+        "/deep" => {
+            if args.is_empty() {
+                return tg.send(
+                    chat_id,
+                    "Dùng: /deep <câu hỏi> để hỏi bằng model mạnh nhất.",
+                );
+            }
+            forced_tier = Some("research");
+            text = args;
         }
         _ => {}
     }
@@ -87,54 +241,173 @@ fn handle(cfg: &Config, store: &Store, tg: &Telegram, deb: &mut Debouncer, chat_
         return tg.send(chat_id, "Bạn đã hết quota tháng này.");
     }
 
-    tg.typing(chat_id);
+    // Keeps the "typing…" indicator alive for the whole (possibly long) model call.
+    let _typing = tg.typing_loop(chat_id);
+    let topics = data.topic_refs();
     let prior = data.last_exchange().map(|(u, a)| router::Prior {
         tier: a.tier.clone(),
         user: u.content.clone(),
         assistant: a.content.clone(),
+        topic: a.topic,
     });
-    let tier = router::classify(cfg, text, prior.as_ref());
-    let (provider, model) = cfg.resolve(&tier);
-    eprintln!("[{chat_id}] tier={tier} model={model}");
-
-    let mut msgs = vec![Msg::new("system", SYSTEM_PROMPT)];
-    if !data.summary.is_empty() {
-        msgs.push(Msg::new("system", &format!("Tóm tắt hội thoại trước đó: {}", data.summary)));
+    let mut cls = router::classify(cfg, text, prior.as_ref(), &topics);
+    if let Some(t) = forced_tier {
+        // /deep overrides only the tier; the topic and code decisions still apply
+        cls.tier = t.to_string();
     }
-    msgs.extend(data.recent());
+    let tier = cls.tier.as_str();
+    let topic_id = match cls.topic {
+        router::TopicChoice::Existing(id) => {
+            data.touch_topic(id);
+            id
+        }
+        // small talk never opens a topic of its own
+        router::TopicChoice::New if tier == "casual" => 0,
+        router::TopicChoice::New => data.topic_for_new(text),
+    };
+    let known_before = topics.iter().any(|t| t.0 == topic_id);
+    eprintln!(
+        "[{chat_id}] tier={tier} topic={topic_id}{}{}{} model={}",
+        match (cls.topic, known_before) {
+            (router::TopicChoice::New, true) => " (gộp vào chủ đề giống)",
+            (router::TopicChoice::New, false) if topic_id != 0 => " (mới)",
+            _ => "",
+        },
+        if cls.wants_code { " code" } else { "" },
+        if forced_tier.is_some() {
+            " (/deep)"
+        } else {
+            ""
+        },
+        cfg.resolve(tier).1
+    );
+    if tier == "research" {
+        tg.send(chat_id, "Đang suy nghĩ kỹ, có thể mất tới khoảng một phút…");
+    }
+
+    let rule = if cls.wants_code {
+        CODE_RULE
+    } else {
+        NO_CODE_RULE
+    };
+    let mut msgs = vec![Msg::new("system", &format!("{SYSTEM_PROMPT}\n{rule}"))];
+    if !data.facts.is_empty() {
+        let lines: Vec<String> = data.facts.iter().map(|f| format!("- {f}")).collect();
+        msgs.push(Msg::new(
+            "system",
+            &format!("Những điều đã biết về người dùng:\n{}", lines.join("\n")),
+        ));
+    }
+    if let Some(t) = data.topic(topic_id).filter(|t| !t.summary.is_empty()) {
+        msgs.push(Msg::new(
+            "system",
+            &format!("Tóm tắt chủ đề «{}» trước đó:\n{}", t.title, t.summary),
+        ));
+    }
+    msgs.extend(data.context(topic_id, store::window_for(tier)));
     msgs.push(Msg::new("user", text));
 
-    let max_tokens = if tier == "casual" { 512 } else { 2048 };
-    match llm::chat(provider, model, &msgs, max_tokens) {
+    match ask(cfg, tier, &msgs, cfg.max_tokens(tier)) {
         Ok(reply) => {
+            // Safety net: if the model volunteered code anyway, drop it. The user can still ask.
+            let reply = if cls.wants_code {
+                reply
+            } else {
+                let (clean, removed) = format::strip_code_blocks(&reply);
+                if removed {
+                    eprintln!("[{chat_id}] đã lược bỏ code không được yêu cầu");
+                }
+                clean
+            };
             tg.send(chat_id, &reply);
-            data.push("user", text, &tier);
-            data.push("assistant", &reply, &tier);
-            data.used += 1;
+            data.push("user", text, tier, topic_id);
+            data.push("assistant", &reply, tier, topic_id);
+            data.record_reply(tier);
             if data.needs_compaction() {
                 compact(cfg, &mut data);
             }
-            match store.save(chat_id, &data) {
-                // Every saved change (messages, summary, quota counter) is queued for KV;
-                // the debouncer rate-limits the actual uploads.
-                Ok(()) => deb.mark(chat_id),
-                Err(e) => eprintln!("lưu history lỗi: {e}"),
-            }
+            persist(app, chat_id, &data);
         }
         Err(e) => {
             eprintln!("LLM lỗi: {e}");
-            tg.send(chat_id, "Xin lỗi, hiện không gọi được mô hình. Thử lại sau nhé.");
+            // Keep the question in history so "thử lại đi" still has something to refer to.
+            data.push_failed(text, tier, topic_id);
+            persist(app, chat_id, &data);
+            tg.send(
+                chat_id,
+                "Xin lỗi, hiện không gọi được mô hình. Thử lại sau nhé.",
+            );
         }
     }
 }
 
-fn flush_backups(cfg: &Config, store: &Store, deb: &mut Debouncer, failed: &std::sync::mpsc::Sender<i64>) {
-    let Some(kv) = &cfg.kv else { return };
-    for id in deb.due(std::time::Instant::now()) {
-        match serde_json::to_string(&store.load(id)) {
+/// Call the tier's model; if its provider fails, retry once on the fallback provider.
+fn ask(cfg: &Config, tier: &str, msgs: &[Msg], max_tokens: u32) -> Result<String, String> {
+    let (p, model) = cfg.resolve(tier);
+    match llm::chat(p, model, msgs, max_tokens) {
+        Ok(r) => Ok(r),
+        Err(e) => match cfg.fallback_for(tier, p) {
+            Some((fp, fm)) => {
+                eprintln!("{model} lỗi ({e}), thử lại bằng model dự phòng {fm}");
+                llm::chat(fp, fm, msgs, max_tokens).map_err(|e2| format!("{e}; dự phòng: {e2}"))
+            }
+            None => Err(e),
+        },
+    }
+}
+
+fn flush_backups(app: &App, failed: &mpsc::Sender<i64>) {
+    let Some(kv) = &app.cfg.kv else { return };
+    let due = app
+        .deb
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .due(Instant::now());
+    for id in due {
+        match serde_json::to_string(&app.store.load(id)) {
             Ok(json) => kv::backup_async(kv, id, json, failed.clone()),
             Err(e) => eprintln!("serialize history {id} lỗi: {e}"),
         }
+    }
+}
+
+/// On SIGTERM/SIGINT (procd stop, Ctrl+C) push any unsent changes to KV before exiting.
+/// Runs on its own thread, so it works even while the main loop is blocked in a long poll.
+fn install_shutdown_handler(app: Arc<App>) {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let mut signals = match signal_hook::iterator::Signals::new([SIGINT, SIGTERM]) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("không cài được signal handler: {e}");
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            eprintln!("nhận tín hiệu dừng, đẩy backup cuối lên KV");
+            shutdown_flush(&app);
+            std::process::exit(0);
+        }
+    });
+}
+
+fn shutdown_flush(app: &App) {
+    let Some(kv) = &app.cfg.kv else { return };
+    let ids = app.deb.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+    let handles: Vec<_> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let json = serde_json::to_string(&app.store.load(id)).ok()?;
+            let kv = kv.clone();
+            Some(std::thread::spawn(move || {
+                if let Err(e) = kv::put(&kv, id, &json) {
+                    eprintln!("backup cuối cho {id} lỗi: {e}");
+                }
+            }))
+        })
+        .collect();
+    for h in handles {
+        let _ = h.join();
     }
 }
 
@@ -143,7 +416,12 @@ fn flush_backups(cfg: &Config, store: &Store, deb: &mut Debouncer, failed: &std:
 /// would later overwrite the good KV backup, so retry for a few minutes first.
 fn restore_from_kv(cfg: &Config, store: &Store) {
     let Some(kv) = &cfg.kv else { return };
-    let mut pending: Vec<i64> = cfg.allowed_chat_ids.iter().copied().filter(|&id| !store.exists(id)).collect();
+    let mut pending: Vec<i64> = cfg
+        .allowed_chat_ids
+        .iter()
+        .copied()
+        .filter(|&id| !store.exists(id))
+        .collect();
     for attempt in 1..=30 {
         pending.retain(|&id| match kv::get(kv, id) {
             Ok(Some(raw)) => {
@@ -162,28 +440,65 @@ fn restore_from_kv(cfg: &Config, store: &Store) {
         if pending.is_empty() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_secs(10));
+        std::thread::sleep(Duration::from_secs(10));
     }
-    eprintln!("CẢNH BÁO: không khôi phục được history của {pending:?} từ KV, tiếp tục với dữ liệu trống");
+    eprintln!(
+        "CẢNH BÁO: không khôi phục được history của {pending:?} từ KV, tiếp tục với dữ liệu trống"
+    );
 }
 
 const NO_SUMMARY: &str = "(chưa có)";
 
 const COMPACT_PROMPT: &str = "Bạn duy trì bộ nhớ dài hạn về người dùng cho một trợ lý chat.\n\n\
-Tóm tắt hiện tại: {SUMMARY}\n\n\
-Hội thoại mới:\n{TRANSCRIPT}\n\
-Viết lại bản tóm tắt cập nhật, tối đa 100 từ, dạng gạch đầu dòng ngắn.\n\
-Chỉ giữ: sự thật về người dùng (tên, nghề nghiệp, thiết bị, sở thích đã nói rõ), dự án hoặc chủ đề \
-họ đang làm, quyết định hoặc kết luận đã chốt, việc còn dang dở.\n\
-Bỏ: lời chào, nội dung giải thích chung chung của trợ lý, danh sách khả năng của trợ lý. \
-Không suy đoán sở thích hay ý định từ một câu hỏi đơn lẻ.\n\
-Giữ nguyên các mục cũ còn đúng. Nếu không có gì đáng nhớ, trả lại nguyên tóm tắt hiện tại \
-(hoặc \"(chưa có)\" nếu chưa có gì).\n\
-Chỉ trả về bản tóm tắt.";
+Những sự thật đã biết về người dùng:\n{FACTS}\n\n\
+Chủ đề đang xử lý: {TITLE}\n\
+Tóm tắt hiện tại của chủ đề này: {SUMMARY}\n\n\
+Hội thoại mới thuộc chủ đề này:\n{TRANSCRIPT}\n\
+Trả về đúng ba phần theo định dạng sau, không thêm gì khác:\n\n\
+FACTS:\n\
+- chỉ các sự thật MỚI về người dùng, chưa có ở danh sách trên (tên, nghề nghiệp, thiết bị, sở thích \
+đã nói rõ), mỗi dòng một sự thật. Nếu không có sự thật mới, viết: (không có)\n\
+SUMMARY:\n\
+- tóm tắt cập nhật của CHỦ ĐỀ NÀY: các chủ đề con, dự án, quyết định đã chốt, việc còn dang dở; \
+tối đa 100 từ, gạch đầu dòng ngắn. Giữ nguyên các mục cũ còn đúng. Nếu chưa có gì đáng nhớ, viết: \
+(chưa có)\n\
+TITLE:\n\
+tên ngắn gọn của chủ đề (tối đa 6 từ), đặt theo điều thực sự đang bàn, không chép nguyên câu hỏi đầu \
+tiên\n\n\
+Quy tắc:\n\
+- Viết bằng tiếng Việt.\n\
+- FACTS chỉ chứa thông tin ổn định, lâu dài do người dùng tự nói (tên, nghề nghiệp, thiết bị, sở thích \
+rõ ràng). Yêu cầu hay việc đang làm nhất thời (ví dụ \"muốn làm một trang web\") KHÔNG phải sự thật: \
+đưa nó vào SUMMARY.\n\
+- SUMMARY không lặp lại những gì đã có trong FACTS và không nhắc tới chủ đề khác.\n\
+- Bỏ: lời chào, nội dung giải thích chung chung của trợ lý, danh sách khả năng của trợ lý. \
+Không suy đoán sở thích hay ý định từ một câu hỏi đơn lẻ.";
 
-fn build_compaction_prompt(summary: &str, transcript: &str) -> String {
-    let s = if summary.is_empty() { NO_SUMMARY } else { summary };
-    COMPACT_PROMPT.replace("{SUMMARY}", s).replace("{TRANSCRIPT}", transcript)
+fn build_compaction_prompt(
+    title: &str,
+    facts: &[String],
+    summary: &str,
+    transcript: &str,
+) -> String {
+    let f = if facts.is_empty() {
+        NO_SUMMARY.to_string()
+    } else {
+        facts
+            .iter()
+            .map(|f| format!("- {f}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let s = if summary.is_empty() {
+        NO_SUMMARY
+    } else {
+        summary
+    };
+    COMPACT_PROMPT
+        .replace("{FACTS}", &f)
+        .replace("{TITLE}", title)
+        .replace("{SUMMARY}", s)
+        .replace("{TRANSCRIPT}", transcript)
 }
 
 /// The model may answer "(chưa có)" when nothing is worth remembering; store that as empty
@@ -197,18 +512,254 @@ fn normalize_summary(s: &str) -> String {
     }
 }
 
+/// If `line` starts with the section header `name` (e.g. "FACTS:", also as "**FACTS:**"),
+/// return what follows it on the same line.
+fn section_header<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let t = line.trim().trim_start_matches(['*', '#', ' ']);
+    let head = t.get(..name.len())?;
+    head.eq_ignore_ascii_case(name)
+        .then(|| t[name.len()..].trim().trim_start_matches('*').trim())
+}
+
+fn is_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim().to_lowercase().as_str(),
+        "" | "(không có)" | "(chưa có)" | "không có"
+    )
+}
+
+fn clean_title(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c: char| "-*•\"'«»` .".contains(c))
+        .to_string()
+}
+
+#[derive(Debug, PartialEq)]
+struct Compaction {
+    /// New facts about the user.
+    facts: Vec<String>,
+    /// Updated summary of the topic ("" = nothing to add).
+    summary: String,
+    /// A better name for the topic, if the model gave one.
+    title: Option<String>,
+}
+
+/// Split the model's compaction reply into facts, summary and title. A reply without the expected
+/// headers is treated as a plain summary, so a model that ignores the format loses nothing.
+fn parse_compaction(reply: &str) -> Compaction {
+    #[derive(PartialEq)]
+    enum Sec {
+        None,
+        Facts,
+        Summary,
+        Title,
+    }
+    let (mut sec, mut seen) = (Sec::None, false);
+    let mut facts: Vec<String> = vec![];
+    let (mut summary, mut title): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+    for line in reply.lines() {
+        let mut body = line;
+        if let Some(rest) = section_header(line, "facts:") {
+            (sec, seen, body) = (Sec::Facts, true, rest);
+        } else if let Some(rest) = section_header(line, "summary:") {
+            (sec, seen, body) = (Sec::Summary, true, rest);
+        } else if let Some(rest) = section_header(line, "title:") {
+            (sec, seen, body) = (Sec::Title, true, rest);
+        }
+        match sec {
+            Sec::Facts => {
+                let f = body.trim().trim_start_matches(['-', '•', '*']).trim();
+                if !is_placeholder(f) {
+                    facts.push(f.to_string());
+                }
+            }
+            Sec::Title => title.push(body),
+            Sec::Summary | Sec::None => summary.push(body),
+        }
+    }
+    if !seen {
+        return Compaction {
+            facts: vec![],
+            summary: normalize_summary(reply),
+            title: None,
+        };
+    }
+    Compaction {
+        facts,
+        summary: normalize_summary(&summary.join("\n")),
+        title: title
+            .iter()
+            .map(|l| clean_title(l))
+            .find(|t| !is_placeholder(t)),
+    }
+}
+
+/// Rolling memory update, one topic at a time: new facts are appended to the durable fact list and
+/// the topic's old messages are folded into that topic's summary. A topic whose summarization
+/// fails keeps its old messages for the next attempt, so nothing is lost.
+fn compact_with(data: &mut UserData, mut summarize: impl FnMut(&str) -> Result<String, String>) {
+    let mut done = HashSet::new();
+    for job in data.compaction_jobs() {
+        let Some(topic) = data.topic(job.topic).cloned() else {
+            continue;
+        };
+        let transcript: String = job
+            .entries
+            .iter()
+            .map(|e| format!("{}: {}\n", e.role, e.content))
+            .collect();
+        let prompt =
+            build_compaction_prompt(&topic.title, &data.facts, &topic.summary, &transcript);
+        match summarize(&prompt) {
+            Ok(reply) => {
+                let c = parse_compaction(&reply);
+                data.add_facts(c.facts);
+                data.set_topic_summary(job.topic, c.summary);
+                // the opening message is a poor name; take the model's on the first compaction
+                if topic.summary.is_empty() {
+                    if let Some(t) = c.title {
+                        data.rename_topic(job.topic, &t);
+                    }
+                }
+                done.insert(job.topic);
+            }
+            Err(e) => eprintln!("compaction chủ đề #{} lỗi: {e}", job.topic),
+        }
+    }
+    data.finish_compaction(&done);
+}
+
+/// Uses the free classify-tier model.
+fn compact(cfg: &Config, data: &mut UserData) {
+    let (p, model) = cfg.resolve("classify");
+    let budget = cfg.max_tokens("classify").max(2048);
+    compact_with(data, |prompt| {
+        llm::chat(p, model, &[Msg::new("user", prompt)], budget)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn two_topic_data() -> (UserData, u32, u32) {
+        let mut d = UserData::default();
+        let a = d.topic_for_new("cấu hình VLAN trên switch");
+        let b = d.topic_for_new("công thức nấu phở bò");
+        for i in 0..8 {
+            d.push("user", &format!("vlan q{i}"), "technical", a);
+            d.push("assistant", &format!("vlan a{i}"), "technical", a);
+            d.push("user", &format!("phở q{i}"), "social", b);
+            d.push("assistant", &format!("phở a{i}"), "social", b);
+        }
+        (d, a, b)
+    }
+
+    const VLAN_REPLY: &str =
+        "FACTS:\n- Dùng switch TP-Link\nSUMMARY:\n- Đang chia VLAN 10 và 20\nTITLE:\nCấu hình VLAN";
+    const PHO_REPLY: &str =
+        "FACTS:\n- Dùng switch TP-Link\nSUMMARY:\n- Muốn nấu phở bò\nTITLE:\n\"Nấu phở bò\"";
+
+    fn reply_by_topic(prompt: &str) -> Result<String, String> {
+        Ok(if prompt.contains("vlan q") {
+            VLAN_REPLY
+        } else {
+            PHO_REPLY
+        }
+        .to_string())
+    }
+
+    // ----- compaction orchestration -----
+
     #[test]
-    fn compaction_prompt_fills_placeholders() {
-        let p = build_compaction_prompt("", "user: hi\n");
-        assert!(p.contains("Tóm tắt hiện tại: (chưa có)"));
+    fn each_topic_gets_its_own_summary_and_a_better_title() {
+        let (mut d, a, b) = two_topic_data();
+        let mut calls = 0;
+        compact_with(&mut d, |p| {
+            calls += 1;
+            reply_by_topic(p)
+        });
+        assert_eq!(calls, 2, "one call per topic with old messages");
+        assert_eq!(d.topic(a).unwrap().summary, "- Đang chia VLAN 10 và 20");
+        assert_eq!(d.topic(b).unwrap().summary, "- Muốn nấu phở bò");
+        assert_eq!(d.topic(a).unwrap().title, "Cấu hình VLAN");
+        assert_eq!(d.topic(b).unwrap().title, "Nấu phở bò");
+        assert_eq!(
+            d.facts,
+            vec!["Dùng switch TP-Link"],
+            "duplicate facts are merged"
+        );
+        assert_eq!(d.messages.len(), store::KEEP_RECENT);
+        assert_eq!(d.compact_retry_at, 0);
+    }
+
+    #[test]
+    fn a_failing_topic_keeps_its_messages_and_the_others_are_still_compacted() {
+        let (mut d, a, b) = two_topic_data();
+        compact_with(&mut d, |p| {
+            if p.contains("phở q") {
+                Err("hết hạn mức".into())
+            } else {
+                reply_by_topic(p)
+            }
+        });
+        assert!(!d.topic(a).unwrap().summary.is_empty());
+        assert!(
+            d.topic(b).unwrap().summary.is_empty(),
+            "failed topic is untouched"
+        );
+        // the failed topic's old messages are still there, ahead of the recent window
+        assert!(d.messages.iter().filter(|e| e.topic == b).count() > 2);
+        assert!(d.compact_retry_at > 0);
+    }
+
+    #[test]
+    fn the_title_is_only_replaced_on_the_first_compaction() {
+        let (mut d, a, _) = two_topic_data();
+        compact_with(&mut d, reply_by_topic);
+        d.rename_topic(a, "Tên do người dùng thích");
+        for i in 0..14 {
+            d.push("user", &format!("vlan q-more{i}"), "technical", a);
+            d.push("assistant", "a", "technical", a);
+        }
+        compact_with(&mut d, reply_by_topic);
+        assert_eq!(d.topic(a).unwrap().title, "Tên do người dùng thích");
+    }
+
+    #[test]
+    fn an_empty_summary_from_the_model_keeps_the_old_one() {
+        let (mut d, a, _) = two_topic_data();
+        d.set_topic_summary(a, "- cũ".into());
+        compact_with(&mut d, |_| {
+            Ok("FACTS:\n(không có)\nSUMMARY:\n(chưa có)\nTITLE:\n(chưa có)".into())
+        });
+        assert_eq!(d.topic(a).unwrap().summary, "- cũ");
+    }
+
+    #[test]
+    fn casual_only_history_needs_no_llm_call() {
+        let mut d = UserData::default();
+        for i in 0..12 {
+            d.push("user", &format!("chào {i}"), "casual", 0);
+            d.push("assistant", "chào bạn", "casual", 0);
+        }
+        compact_with(&mut d, |_| panic!("must not call the model"));
+        assert_eq!(d.messages.len(), store::KEEP_RECENT);
+    }
+
+    // ----- prompt and reply parsing -----
+
+    #[test]
+    fn compaction_prompt_fills_all_placeholders() {
+        let p = build_compaction_prompt("Cấu hình VLAN", &[], "", "user: hi\n");
+        assert!(p.contains("Chủ đề đang xử lý: Cấu hình VLAN"));
+        assert!(p.contains("Tóm tắt hiện tại của chủ đề này: (chưa có)"));
         assert!(p.contains("user: hi"));
-        assert!(!p.contains("{SUMMARY}") && !p.contains("{TRANSCRIPT}"));
-        let p = build_compaction_prompt("- tên Dịch", "x");
-        assert!(p.contains("- tên Dịch"));
+        for ph in ["{FACTS}", "{TITLE}", "{SUMMARY}", "{TRANSCRIPT}"] {
+            assert!(!p.contains(ph), "{ph} chưa được thay");
+        }
+        let p = build_compaction_prompt("t", &["tên Dịch".into()], "- dự án bot", "x");
+        assert!(p.contains("- tên Dịch") && p.contains("- dự án bot"));
     }
 
     #[test]
@@ -216,22 +767,100 @@ mod tests {
         assert_eq!(normalize_summary(" (chưa có)\n"), "");
         assert_eq!(normalize_summary(" - tên Dịch\n"), "- tên Dịch");
     }
-}
 
-/// Rolling summary: fold old messages into the summary using the free classify-tier model.
-fn compact(cfg: &Config, data: &mut UserData) {
-    let old = data.old_part();
-    if old.is_empty() {
-        // Only casual chatter aged out: drop it without an LLM call.
-        let keep = data.summary.clone();
-        data.apply_compaction(keep);
-        return;
+    #[test]
+    fn parses_facts_summary_and_title() {
+        let c = parse_compaction(
+            "FACTS:\n- Tên là Dịch\n- Dùng router WRT1200AC\nSUMMARY:\n- Đang viết bot Telegram bằng Rust\n- Chạy trên OpenWrt\nTITLE:\nBot Telegram trên router",
+        );
+        assert_eq!(c.facts, vec!["Tên là Dịch", "Dùng router WRT1200AC"]);
+        assert_eq!(
+            c.summary,
+            "- Đang viết bot Telegram bằng Rust\n- Chạy trên OpenWrt"
+        );
+        assert_eq!(c.title.as_deref(), Some("Bot Telegram trên router"));
     }
-    let transcript: String = old.iter().map(|e| format!("{}: {}\n", e.role, e.content)).collect();
-    let prompt = build_compaction_prompt(&data.summary, &transcript);
-    let (p, model) = cfg.resolve("classify");
-    match llm::chat(p, model, &[Msg::new("user", &prompt)], 1024) {
-        Ok(s) => data.apply_compaction(normalize_summary(&s)),
-        Err(e) => eprintln!("compaction lỗi: {e}"),
+
+    #[test]
+    fn parses_decorated_headers_and_same_line_content() {
+        let c = parse_compaction(
+            "**FACTS:**\n• thích Rust\n**SUMMARY:** - làm bot\n**TITLE:** \"Bot Rust\"",
+        );
+        assert_eq!(c.facts, vec!["thích Rust"]);
+        assert_eq!(c.summary, "- làm bot");
+        assert_eq!(c.title.as_deref(), Some("Bot Rust"));
+    }
+
+    #[test]
+    fn placeholders_mean_no_facts_no_summary_and_no_title() {
+        let c = parse_compaction("FACTS:\n(không có)\nSUMMARY:\n(chưa có)\nTITLE:\n(chưa có)");
+        assert!(c.facts.is_empty());
+        assert_eq!(c.summary, "");
+        assert_eq!(c.title, None);
+    }
+
+    #[test]
+    fn a_reply_without_a_title_section_is_still_fine() {
+        let c = parse_compaction("FACTS:\n(không có)\nSUMMARY:\n- ý chính");
+        assert_eq!(c.summary, "- ý chính");
+        assert_eq!(c.title, None);
+    }
+
+    #[test]
+    fn reply_without_headers_is_treated_as_the_summary() {
+        let c = parse_compaction("- Đang debug VLAN\n- Dùng OpenWrt");
+        assert!(c.facts.is_empty() && c.title.is_none());
+        assert_eq!(c.summary, "- Đang debug VLAN\n- Dùng OpenWrt");
+    }
+
+    // ----- commands and texts -----
+
+    #[test]
+    fn commands_are_parsed_with_args_and_bot_suffix() {
+        assert_eq!(
+            parse_command("/deep tại sao?"),
+            ("/deep".to_string(), "tại sao?")
+        );
+        assert_eq!(
+            parse_command("/Deep@my_bot   hỏi gì đó "),
+            ("/deep".to_string(), "hỏi gì đó")
+        );
+        assert_eq!(parse_command("/usage"), ("/usage".to_string(), ""));
+        assert_eq!(parse_command("  xin chào "), (String::new(), "xin chào"));
+        assert_eq!(parse_command("/lạ lạ").0, "/lạ");
+    }
+
+    #[test]
+    fn usage_lists_per_tier_counts() {
+        let mut d = UserData {
+            month: "2026-12".into(),
+            ..Default::default()
+        };
+        assert_eq!(usage_text(&d, 500), "Tháng 2026-12: 0/500 câu");
+        d.record_reply("social");
+        d.record_reply("casual");
+        d.record_reply("social");
+        let t = usage_text(&d, 500);
+        assert!(t.starts_with("Tháng 2026-12: 3/500 câu"));
+        assert!(t.contains("casual 1 · social 2"));
+    }
+
+    #[test]
+    fn facts_text_handles_empty_and_filled() {
+        assert!(facts_text(&[]).contains("chưa nhớ"));
+        assert!(facts_text(&["a".into(), "b".into()]).ends_with("- a\n- b"));
+    }
+
+    #[test]
+    fn topics_text_lists_ids_titles_and_summary_marker() {
+        let mut d = UserData::default();
+        assert!(topics_text(&d).contains("Chưa có chủ đề"));
+        let a = d.topic_for_new("cấu hình VLAN");
+        let b = d.topic_for_new("nấu phở");
+        d.set_topic_summary(a, "- s".into());
+        d.touch_topic(a);
+        let t = topics_text(&d);
+        assert!(t.contains(&format!("#{a} cấu hình VLAN (đã có tóm tắt)")));
+        assert!(t.contains(&format!("#{b} nấu phở")) && !t.contains("nấu phở (đã"));
     }
 }

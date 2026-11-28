@@ -15,6 +15,8 @@ start_service() {
 	procd_set_param command /usr/bin/ai-bot /etc/ai-bot/config.json
 	# respawn <threshold s> <timeout s> <retries>: retry forever, 5s apart
 	procd_set_param respawn 3600 5 0
+	# on stop the bot pushes unsent history to KV: give it time before SIGKILL
+	procd_set_param term_timeout 15
 	# stdout/stderr go to logd (RAM), read with: logread -e ai-bot
 	procd_set_param stdout 1
 	procd_set_param stderr 1

@@ -13,11 +13,20 @@ pub struct Debouncer {
 
 impl Debouncer {
     pub fn new(interval: Duration) -> Debouncer {
-        Debouncer { interval, last: HashMap::new(), dirty: HashSet::new() }
+        Debouncer {
+            interval,
+            last: HashMap::new(),
+            dirty: HashSet::new(),
+        }
     }
 
     pub fn mark(&mut self, chat_id: i64) {
         self.dirty.insert(chat_id);
+    }
+
+    /// Every user with unsent changes, regardless of the interval (used on shutdown).
+    pub fn take_all(&mut self) -> Vec<i64> {
+        self.dirty.drain().collect()
     }
 
     /// Users that should be uploaded now. Returned users are no longer dirty;
@@ -27,7 +36,11 @@ impl Debouncer {
             .dirty
             .iter()
             .copied()
-            .filter(|id| self.last.get(id).map_or(true, |t| now.duration_since(*t) >= self.interval))
+            .filter(|id| {
+                self.last
+                    .get(id)
+                    .is_none_or(|t| now.duration_since(*t) >= self.interval)
+            })
             .collect();
         for id in &ready {
             self.dirty.remove(id);
@@ -54,6 +67,20 @@ mod tests {
         assert_eq!(d.due(t0 + Duration::from_secs(60)), vec![1]);
         // nothing dirty -> nothing due
         assert!(d.due(t0 + Duration::from_secs(200)).is_empty());
+    }
+
+    #[test]
+    fn take_all_returns_every_dirty_user_ignoring_interval() {
+        let t0 = Instant::now();
+        let mut d = Debouncer::new(Duration::from_secs(60));
+        d.mark(1);
+        assert_eq!(d.due(t0), vec![1]);
+        d.mark(1);
+        d.mark(2);
+        let mut all = d.take_all();
+        all.sort();
+        assert_eq!(all, vec![1, 2]);
+        assert!(d.take_all().is_empty());
     }
 
     #[test]
