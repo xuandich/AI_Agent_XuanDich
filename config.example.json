@@ -1,0 +1,53 @@
+{
+  "telegram_token": "123456:ABC...",
+  "allowed_chat_ids": [
+    111111111
+  ],
+  "data_dir": "./data",
+  "monthly_quota": 500,
+  "kv": {
+    "account_id": "YOUR_ACCOUNT_ID",
+    "namespace_id": "YOUR_KV_NAMESPACE_ID",
+    "api_token": "CF_API_TOKEN_WITH_WORKERS_KV_EDIT"
+  },
+  "providers": {
+    "cloudflare": {
+      "kind": "openai",
+      "base_url": "https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/v1",
+      "api_key": "CF_API_TOKEN"
+    },
+    "deepseek": {
+      "kind": "openai",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "DEEPSEEK_KEY"
+    },
+    "claude": {
+      "kind": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "api_key": "",
+      "enabled": false
+    }
+  },
+  "tiers": {
+    "classify": {
+      "provider": "cloudflare",
+      "model": "@cf/openai/gpt-oss-20b"
+    },
+    "casual": {
+      "provider": "cloudflare",
+      "model": "@cf/openai/gpt-oss-20b"
+    },
+    "social": {
+      "provider": "deepseek",
+      "model": "deepseek-chat"
+    },
+    "technical": {
+      "provider": "deepseek",
+      "model": "deepseek-chat"
+    },
+    "research": {
+      "provider": "deepseek",
+      "model": "deepseek-reasoner"
+    }
+  }
+}
