@@ -169,13 +169,22 @@ fn parse_command(text: &str) -> (String, &str) {
     )
 }
 
+/// A monthly limit where 0 means "no limit" (None).
+fn cap_of(n: u32) -> Option<u32> {
+    (n != 0).then_some(n)
+}
+
+/// `quota` 0 = unlimited. `search`: None = search is off, Some(None) = unlimited, Some(Some(n)) = cap.
 fn usage_text(
     data: &UserData,
     quota: u32,
-    search_limit: Option<u32>,
+    search: Option<Option<u32>>,
     token_cap: Option<u64>,
 ) -> String {
-    let mut s = format!("Tháng {}: {}/{} câu", data.month, data.used, quota);
+    let mut s = match cap_of(quota) {
+        Some(q) => format!("Tháng {}: {}/{q} câu", data.month, data.used),
+        None => format!("Tháng {}: {} câu (không giới hạn)", data.month, data.used),
+    };
     if !data.tier_counts.is_empty() {
         let parts: Vec<String> = data
             .tier_counts
@@ -184,11 +193,16 @@ fn usage_text(
             .collect();
         s.push_str(&format!("\nTheo loại: {}", parts.join(" · ")));
     }
-    if let Some(limit) = search_limit {
-        s.push_str(&format!(
+    match search {
+        Some(Some(limit)) => s.push_str(&format!(
             "\nTìm kiếm internet: {}/{limit} lượt",
             data.search_used
-        ));
+        )),
+        Some(None) => s.push_str(&format!(
+            "\nTìm kiếm internet: {} lượt (không giới hạn)",
+            data.search_used
+        )),
+        None => {}
     }
     if let Some(cap) = token_cap {
         s.push_str(&format!("\nToken: {}/{cap}", data.tokens_total()));
@@ -267,10 +281,15 @@ fn parse_confirmation(text: &str) -> Option<bool> {
     }
 }
 
-fn search_prompt(left: u32, limit: u32) -> String {
+/// `left_of` is (lượt còn lại, hạn mức), or None when searches are unlimited.
+fn search_prompt(left_of: Option<(u32, u32)>) -> String {
+    let allowance = match left_of {
+        Some((left, limit)) => format!("tháng này bạn còn {left}/{limit} lượt"),
+        None => "bạn không bị giới hạn số lượt".to_string(),
+    };
     format!(
         "Câu này cần thông tin mới trên internet. Mỗi lần tìm tốn nhiều token (khoảng 10 nghìn), \
-tháng này bạn còn {left}/{limit} lượt.\nNhắn **có** để mình tìm, hoặc **không** để mình trả lời \
+{allowance}.\nNhắn **có** để mình tìm, hoặc **không** để mình trả lời \
 bằng kiến thức sẵn có (có thể đã cũ)."
     )
 }
@@ -326,11 +345,12 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     let mut data = store.load(chat_id);
     data.roll_month(cfg.timezone_offset_hours);
 
-    // The personal search cap (if any) replaces the global one.
-    let search_limit = cfg
+    // The personal search cap (if any) replaces the global one; 0 means unlimited.
+    // None: search not configured. Some(None): unlimited. Some(Some(n)): at most n a month.
+    let search_cap: Option<Option<u32>> = cfg
         .web_search
         .as_ref()
-        .map(|w| policy.search_limit.unwrap_or(w.monthly_limit));
+        .map(|w| cap_of(policy.search_limit.unwrap_or(w.monthly_limit)));
     let (cmd, args) = parse_command(text);
     let mut text = text;
     let mut forced_tier: Option<&str> = None;
@@ -338,7 +358,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     match cmd.as_str() {
         "/start" | "/help" => return tg.send(chat_id, HELP),
         "/usage" => {
-            let mut t = usage_text(&data, policy.quota, search_limit, policy.monthly_tokens);
+            let mut t = usage_text(&data, policy.quota, search_cap, policy.monthly_tokens);
             if let Some(kv) = &cfg.kv {
                 match cloudflare_line(kv) {
                     Ok(line) => t.push_str(&format!("\n{line}")),
@@ -391,7 +411,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         _ => {}
     }
 
-    if data.used >= policy.quota {
+    if cap_of(policy.quota).is_some_and(|q| data.used >= q) {
         return tg.send(chat_id, "Bạn đã hết quota tháng này.");
     }
     if policy
@@ -407,9 +427,11 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     // A question is waiting for a yes/no to "search the internet?"
     if let Some(p) = data.pending_search.take() {
         if let Some(yes) = parse_confirmation(text) {
-            let allowed = search_limit.is_some_and(|limit| data.search_used < limit)
+            let allowed = search_cap
+                .is_some_and(|cap| cap.is_none_or(|limit| data.search_used < limit))
                 && cfg.search_provider().is_some();
-            let note = (yes && !allowed).then(|| search_limit_note(search_limit.unwrap_or(0)));
+            let note =
+                (yes && !allowed).then(|| search_limit_note(search_cap.flatten().unwrap_or(0)));
             return respond(
                 app,
                 chat_id,
@@ -477,8 +499,8 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     let mut search = false;
     let mut note = None;
     if cls.wants_search || forced_search {
-        if let (Some(_), Some(limit)) = (cfg.search_provider(), search_limit) {
-            if data.search_used >= limit {
+        if let (Some(_), Some(cap)) = (cfg.search_provider(), search_cap) {
+            if let Some(limit) = cap.filter(|l| data.search_used >= *l) {
                 note = Some(search_limit_note(limit));
             } else if forced_search {
                 // the user asked for it explicitly
@@ -492,7 +514,10 @@ fn handle(app: &App, chat_id: i64, text: &str) {
                     wants_code: cls.wants_code,
                 });
                 persist(app, chat_id, &data);
-                return tg.send(chat_id, &search_prompt(limit - data.search_used, limit));
+                return tg.send(
+                    chat_id,
+                    &search_prompt(cap.map(|l| (l - data.search_used, l))),
+                );
             }
         }
     }
@@ -1231,8 +1256,30 @@ mod tests {
             ..Default::default()
         };
         d.search_used = 3;
-        assert!(usage_text(&d, 500, Some(30), None).ends_with("Tìm kiếm internet: 3/30 lượt"));
+        assert!(usage_text(&d, 500, Some(Some(30)), None).ends_with("Tìm kiếm internet: 3/30 lượt"));
         assert!(!usage_text(&d, 500, None, None).contains("Tìm kiếm"));
+    }
+
+    #[test]
+    fn zero_means_unlimited_in_usage_and_search_prompt() {
+        let mut d = UserData {
+            month: "2026-12".into(),
+            ..Default::default()
+        };
+        d.used = 7;
+        d.search_used = 4;
+        assert_eq!(cap_of(0), None);
+        assert_eq!(cap_of(5), Some(5));
+        let t = usage_text(&d, 0, Some(None), None);
+        assert!(
+            t.starts_with("Tháng 2026-12: 7 câu (không giới hạn)"),
+            "{t}"
+        );
+        assert!(
+            t.ends_with("Tìm kiếm internet: 4 lượt (không giới hạn)"),
+            "{t}"
+        );
+        assert!(search_prompt(None).contains("không bị giới hạn"));
     }
 
     #[test]
@@ -1288,7 +1335,7 @@ mod tests {
 
     #[test]
     fn the_search_prompt_states_the_cost_and_the_remaining_allowance() {
-        let p = search_prompt(27, 30);
+        let p = search_prompt(Some((27, 30)));
         assert!(
             p.contains("27/30")
                 && p.contains("10 nghìn")

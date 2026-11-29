@@ -77,13 +77,13 @@ pub struct UserCfg {
     /// false blocks the person without removing their entry or data.
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Replies per month; omit to use the global `monthly_quota`.
+    /// Replies per month; omit to use the global `monthly_quota`. 0 = no limit.
     #[serde(default)]
     pub monthly_quota: Option<u32>,
-    /// Internet searches per month; omit to use `web_search.monthly_limit`. 0 turns them off.
+    /// Internet searches per month; omit to use `web_search.monthly_limit`. 0 = no limit.
     #[serde(default)]
     pub search_limit: Option<u32>,
-    /// Tokens (input + output of the answering model) per month; omit for no cap.
+    /// Tokens (input + output of the answering model) per month; omit or 0 for no cap.
     #[serde(default)]
     pub monthly_tokens: Option<u64>,
     /// false: no `/deep`, and the classifier's "research" tier is downgraded to "technical".
@@ -234,7 +234,8 @@ impl Config {
             Some(u) => Some(Policy {
                 quota: u.monthly_quota.unwrap_or(self.monthly_quota),
                 search_limit: u.search_limit,
-                monthly_tokens: u.monthly_tokens,
+                // 0 = no cap, same as for quota and searches
+                monthly_tokens: u.monthly_tokens.filter(|&t| t != 0),
                 allow_deep: u.allow_deep,
             }),
             None => self.allowed_chat_ids.contains(&chat_id).then_some(Policy {
@@ -390,6 +391,12 @@ mod tests {
             (10, Some(0), Some(5000), false)
         );
         assert!(c.policy(3).is_none());
+        let zero = raw.replace(
+            r#"{"chat_id":4}"#,
+            r#"{"chat_id":4,"monthly_quota":0,"monthly_tokens":0}"#,
+        );
+        let p4 = Config::parse(&zero).unwrap().policy(4).unwrap();
+        assert_eq!((p4.quota, p4.monthly_tokens), (0, None)); // 0 = unlimited, kept as 0 for quota
         assert_eq!(c.policy(4).unwrap().quota, 100);
         assert!(c.policy(99).is_none());
     }

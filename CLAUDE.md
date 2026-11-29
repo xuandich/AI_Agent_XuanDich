@@ -29,7 +29,7 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 - `/usage` hiện quota tháng, số tìm kiếm, và neuron Cloudflare dùng hôm nay (đọc qua GraphQL `aiInferenceAdaptiveGroups`, hạn mức miễn phí 10.000 neuron/ngày, reset 0h UTC; token cần quyền Account Analytics: Read).
 
 ## Người dùng và trang cấu hình
-- Whitelist = `users` (enabled) ∪ `allowed_chat_ids`; `users` thắng khi trùng id. Mỗi người có thể có `monthly_quota`, `search_limit` (0 = tắt), `monthly_tokens`, `allow_deep` (`Config::policy`). `allow_deep=false` chặn `/deep` và hạ tier `research` xuống `technical`.
+- Whitelist = `users` (enabled) ∪ `allowed_chat_ids`; `users` thắng khi trùng id. Mỗi người có thể có `monthly_quota`, `search_limit`, `monthly_tokens` (bỏ trống = mặc định chung; 0 = không giới hạn; số khác = giới hạn đó. `monthly_quota` và `web_search.monthly_limit` chung cũng vậy), `monthly_tokens`, `allow_deep` (`Config::policy`). `allow_deep=false` chặn `/deep` và hạ tier `research` xuống `technical`.
 - Token đếm trong `UserData` (`tokens_in/out`, reset cùng tháng), chỉ tính model trả lời; không tính phân loại/tóm tắt.
 - Trang admin (`src/admin.rs` + `admin.html`, `std::net`, không thêm crate): bind IP LAN, HTTP Basic với `admin.password`, khóa hiện `********` và được ghép lại khi lưu, `Config::parse` kiểm tra trước khi ghi, ghi atomic chmod 600, 5 bản `config.json.bak1..5` xoay vòng, POST đòi header `X-Requested-With`. Config chỉ đọc lúc khởi động nên có nút Khởi động lại (thoát sạch, procd respawn).
 - Xoá dữ liệu người dùng từ trang admin qua `wipe_user`: giữ bộ đếm tháng, lấy `user_lock` (mỗi người một khóa, `handle` cũng giữ) và đẩy KV sau khi xoá.

@@ -50,7 +50,7 @@
   <button id="adduser">+ Thêm người</button><button id="reloadusers">Nạp lại</button></div>
   <small id="udef"></small>
   <div id="ulist"></div>
-  <small>Ô để trống = dùng mặc định chung. Giới hạn tìm kiếm 0 = tắt tìm kiếm cho người đó. “Tắt” chặn người đó nhưng giữ dữ liệu.
+  <small>Ô để trống = dùng mặc định chung. Ô có số = giới hạn theo số đó; nhập 0 = không giới hạn (cả ba ô: Câu, Tìm kiếm, Token). “Tắt” chặn người đó nhưng giữ dữ liệu.
   Lưu chỉ ghi file (cần Khởi động lại để áp dụng). Các nút Xoá có hiệu lực ngay và không hoàn tác được; bộ đếm tháng được giữ nguyên.</small>
 </div>
 <div id="v-bak" hidden>
@@ -168,9 +168,9 @@ function userCard(u, defs) {
   })();
   const [idL, id] = numField('Chat ID', u.chat_id, 'số chat id Telegram');
   const [enL, enabled] = boolField('Được dùng bot', u.enabled);
-  const [qL, quota] = numField('Câu/tháng', u.monthly_quota, 'mặc định ' + defs.monthly_quota);
-  const [sL, search] = numField('Tìm kiếm/tháng', u.search_limit, defs.search_limit == null ? 'tìm kiếm chưa bật' : 'mặc định ' + defs.search_limit);
-  const [tL, tokens] = numField('Token/tháng', u.monthly_tokens, 'không giới hạn');
+  const [qL, quota] = numField('Câu/tháng', u.monthly_quota, (defs.monthly_quota ? 'mặc định ' + defs.monthly_quota : 'mặc định: không giới hạn'));
+  const [sL, search] = numField('Tìm kiếm/tháng', u.search_limit, defs.search_limit == null ? 'tìm kiếm chưa bật' : (defs.search_limit ? 'mặc định ' + defs.search_limit : 'mặc định: không giới hạn'));
+  const [tL, tokens] = numField('Token/tháng', u.monthly_tokens, 'trống hoặc 0 = không giới hạn');
   const [dL, deep] = boolField('Cho dùng /deep', u.allow_deep);
   [nameL, idL, enL, qL, sL, tL, dL].forEach(x => fs.appendChild(x));
   const st = u.stats || {};
@@ -202,8 +202,8 @@ async function loadUsers() {
   const box = $('ulist'); box.textContent = ''; userRows = [];
   try {
     const d = JSON.parse(await api('/api/users'));
-    $('udef').textContent = 'Mặc định chung: ' + d.defaults.monthly_quota + ' câu/tháng; tìm kiếm '
-      + (d.defaults.search_limit == null ? 'chưa bật' : d.defaults.search_limit + '/tháng') + '. Giới hạn đang áp dụng là của lần khởi động gần nhất.';
+    $('udef').textContent = 'Mặc định chung: ' + (d.defaults.monthly_quota || 'không giới hạn') + ' câu/tháng; tìm kiếm '
+      + (d.defaults.search_limit == null ? 'chưa bật' : (d.defaults.search_limit || 'không giới hạn') + '/tháng') + '. Giới hạn đang áp dụng là của lần khởi động gần nhất.';
     for (const u of d.users) { const c = userCard(u, d.defaults); userRows.push(c); box.appendChild(c.el); }
     window._udefs = d.defaults;
     clearMsg();
