@@ -1,3 +1,4 @@
+mod admin;
 mod backup;
 mod cfusage;
 mod config;
@@ -35,9 +36,21 @@ struct App {
     store: Store,
     tg: Telegram,
     deb: Mutex<Debouncer>,
+    /// One lock per user: held while a message is handled and while the admin page changes
+    /// that user's data, so the two never overwrite each other.
+    locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
 }
 
 impl App {
+    fn user_lock(&self, chat_id: i64) -> Arc<Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(chat_id)
+            .or_default()
+            .clone()
+    }
+
     fn mark_dirty(&self, chat_id: i64) {
         self.deb
             .lock()
@@ -64,13 +77,15 @@ fn main() {
             cfg.backup_interval_secs,
         ))),
         cfg,
+        locks: Mutex::new(HashMap::new()),
     });
     eprintln!(
         "ai-bot khởi động, {} user trong whitelist",
-        app.cfg.allowed_chat_ids.len()
+        app.cfg.allowed_ids().len()
     );
     restore_from_kv(&app.cfg, &app.store);
     install_shutdown_handler(app.clone());
+    start_admin(&app, &path);
 
     let (fail_tx, fail_rx) = mpsc::channel::<i64>();
     // One worker thread per user: users never block each other, while each user's own
@@ -100,7 +115,7 @@ fn main() {
                 continue;
             }
             // Access control: silently ignore anyone not whitelisted
-            if !app.cfg.allowed_chat_ids.contains(&u.chat_id) {
+            if app.cfg.policy(u.chat_id).is_none() {
                 eprintln!("bỏ qua chat_id không có trong whitelist: {}", u.chat_id);
                 continue;
             }
@@ -154,7 +169,12 @@ fn parse_command(text: &str) -> (String, &str) {
     )
 }
 
-fn usage_text(data: &UserData, quota: u32, search_limit: Option<u32>) -> String {
+fn usage_text(
+    data: &UserData,
+    quota: u32,
+    search_limit: Option<u32>,
+    token_cap: Option<u64>,
+) -> String {
     let mut s = format!("Tháng {}: {}/{} câu", data.month, data.used, quota);
     if !data.tier_counts.is_empty() {
         let parts: Vec<String> = data
@@ -169,6 +189,11 @@ fn usage_text(data: &UserData, quota: u32, search_limit: Option<u32>) -> String 
             "\nTìm kiếm internet: {}/{limit} lượt",
             data.search_used
         ));
+    }
+    if let Some(cap) = token_cap {
+        s.push_str(&format!("\nToken: {}/{cap}", data.tokens_total()));
+    } else if data.tokens_total() > 0 {
+        s.push_str(&format!("\nToken đã dùng: {}", data.tokens_total()));
     }
     s
 }
@@ -292,10 +317,20 @@ struct Plan {
 
 fn handle(app: &App, chat_id: i64, text: &str) {
     let (cfg, store, tg) = (&app.cfg, &app.store, &app.tg);
+    // Config is fixed for the process lifetime, so a user disabled meanwhile is caught at poll.
+    let Some(policy) = cfg.policy(chat_id) else {
+        return;
+    };
+    let lock = app.user_lock(chat_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = store.load(chat_id);
     data.roll_month(cfg.timezone_offset_hours);
 
-    let search_limit = cfg.web_search.as_ref().map(|w| w.monthly_limit);
+    // The personal search cap (if any) replaces the global one.
+    let search_limit = cfg
+        .web_search
+        .as_ref()
+        .map(|w| policy.search_limit.unwrap_or(w.monthly_limit));
     let (cmd, args) = parse_command(text);
     let mut text = text;
     let mut forced_tier: Option<&str> = None;
@@ -303,7 +338,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     match cmd.as_str() {
         "/start" | "/help" => return tg.send(chat_id, HELP),
         "/usage" => {
-            let mut t = usage_text(&data, cfg.monthly_quota, search_limit);
+            let mut t = usage_text(&data, policy.quota, search_limit, policy.monthly_tokens);
             if let Some(kv) = &cfg.kv {
                 match cloudflare_line(kv) {
                     Ok(line) => t.push_str(&format!("\n{line}")),
@@ -328,6 +363,9 @@ fn handle(app: &App, chat_id: i64, text: &str) {
             );
         }
         "/deep" => {
+            if !policy.allow_deep {
+                return tg.send(chat_id, "Tài khoản của bạn không được dùng /deep.");
+            }
             if args.is_empty() {
                 return tg.send(
                     chat_id,
@@ -353,8 +391,14 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         _ => {}
     }
 
-    if data.used >= cfg.monthly_quota {
+    if data.used >= policy.quota {
         return tg.send(chat_id, "Bạn đã hết quota tháng này.");
+    }
+    if policy
+        .monthly_tokens
+        .is_some_and(|cap| data.tokens_total() >= cap)
+    {
+        return tg.send(chat_id, "Bạn đã hết hạn mức token tháng này.");
     }
 
     // Keeps the "typing…" indicator alive for the whole (possibly long) model call.
@@ -363,9 +407,8 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     // A question is waiting for a yes/no to "search the internet?"
     if let Some(p) = data.pending_search.take() {
         if let Some(yes) = parse_confirmation(text) {
-            let allowed = cfg
-                .search_provider()
-                .is_some_and(|(_, _, limit)| data.search_used < limit);
+            let allowed = search_limit.is_some_and(|limit| data.search_used < limit)
+                && cfg.search_provider().is_some();
             let note = (yes && !allowed).then(|| search_limit_note(search_limit.unwrap_or(0)));
             return respond(
                 app,
@@ -395,6 +438,9 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     if let Some(t) = forced_tier {
         // /deep overrides only the tier; the topic and code decisions still apply
         cls.tier = t.to_string();
+    }
+    if !policy.allow_deep && cls.tier == "research" {
+        cls.tier = "technical".to_string();
     }
     let tier = cls.tier.as_str();
     let topic_id = match cls.topic {
@@ -431,7 +477,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     let mut search = false;
     let mut note = None;
     if cls.wants_search || forced_search {
-        if let Some((_, _, limit)) = cfg.search_provider() {
+        if let (Some(_), Some(limit)) = (cfg.search_provider(), search_limit) {
             if data.search_used >= limit {
                 note = Some(search_limit_note(limit));
             } else if forced_search {
@@ -576,6 +622,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
             data.push("user", text, tier, topic_id);
             data.push("assistant", &reply, tier, topic_id);
             data.record_reply(tier);
+            data.add_tokens(r.usage.input, r.usage.output);
             if r.searches > 0 {
                 // only a search that really ran counts against the monthly limit
                 data.search_used += 1;
@@ -655,6 +702,58 @@ fn install_shutdown_handler(app: Arc<App>) {
     });
 }
 
+/// Optional config-editing page. A bind failure is logged but never stops the bot itself.
+fn start_admin(app: &Arc<App>, config_path: &str) {
+    let Some(a) = &app.cfg.admin else { return };
+    let for_restart = app.clone();
+    let for_stats = app.clone();
+    let for_wipe = app.clone();
+    let ctx = admin::Ctx {
+        path: config_path.to_string(),
+        password: a.password.clone(),
+        // Same clean exit as SIGTERM; procd respawns the bot with the new config.
+        on_restart: Box::new(move || {
+            shutdown_flush(&for_restart);
+            std::process::exit(0);
+        }),
+        user_stats: Box::new(move |id| user_stats(&for_stats, id)),
+        wipe_user: Box::new(move |id, kind| wipe_user(&for_wipe, id, kind)),
+    };
+    match admin::spawn(&a.listen, ctx) {
+        Ok(()) => eprintln!("trang cấu hình: http://{}/", a.listen),
+        Err(e) => eprintln!("không mở được trang cấu hình: {e}"),
+    }
+}
+
+/// Counters and memory sizes for the admin page (read-only; the month is rolled in memory
+/// only, so a stale month shows zeros instead of last month's numbers).
+fn user_stats(app: &App, chat_id: i64) -> serde_json::Value {
+    let mut d = app.store.load(chat_id);
+    d.roll_month(app.cfg.timezone_offset_hours);
+    serde_json::json!({
+        "month": d.month, "used": d.used, "search_used": d.search_used,
+        "tokens_in": d.tokens_in, "tokens_out": d.tokens_out, "tier_counts": d.tier_counts,
+        "facts": d.facts.len(), "messages": d.messages.len(), "topics": d.topics.len(),
+    })
+}
+
+/// Erase a person's stored conversation and/or remembered facts. Waits for any reply being
+/// written for them, and queues a KV backup so the cloud copy is cleaned too.
+fn wipe_user(app: &App, chat_id: i64, kind: &str) -> Result<(), String> {
+    let lock = app.user_lock(chat_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = app.store.load(chat_id);
+    if kind == "conversation" || kind == "all" {
+        d.reset_conversation();
+    }
+    if kind == "facts" || kind == "all" {
+        d.facts.clear();
+    }
+    app.store.save(chat_id, &d)?;
+    app.mark_dirty(chat_id);
+    Ok(())
+}
+
 fn shutdown_flush(app: &App) {
     let Some(kv) = &app.cfg.kv else { return };
     let ids = app.deb.lock().unwrap_or_else(|e| e.into_inner()).take_all();
@@ -681,7 +780,7 @@ fn shutdown_flush(app: &App) {
 fn restore_from_kv(cfg: &Config, store: &Store) {
     let Some(kv) = &cfg.kv else { return };
     let mut pending: Vec<i64> = cfg
-        .allowed_chat_ids
+        .allowed_ids()
         .iter()
         .copied()
         .filter(|&id| !store.exists(id))
@@ -1116,11 +1215,11 @@ mod tests {
             month: "2026-12".into(),
             ..Default::default()
         };
-        assert_eq!(usage_text(&d, 500, None), "Tháng 2026-12: 0/500 câu");
+        assert_eq!(usage_text(&d, 500, None, None), "Tháng 2026-12: 0/500 câu");
         d.record_reply("social");
         d.record_reply("casual");
         d.record_reply("social");
-        let t = usage_text(&d, 500, None);
+        let t = usage_text(&d, 500, None, None);
         assert!(t.starts_with("Tháng 2026-12: 3/500 câu"));
         assert!(t.contains("casual 1 · social 2"));
     }
@@ -1132,8 +1231,8 @@ mod tests {
             ..Default::default()
         };
         d.search_used = 3;
-        assert!(usage_text(&d, 500, Some(30)).ends_with("Tìm kiếm internet: 3/30 lượt"));
-        assert!(!usage_text(&d, 500, None).contains("Tìm kiếm"));
+        assert!(usage_text(&d, 500, Some(30), None).ends_with("Tìm kiếm internet: 3/30 lượt"));
+        assert!(!usage_text(&d, 500, None, None).contains("Tìm kiếm"));
     }
 
     #[test]

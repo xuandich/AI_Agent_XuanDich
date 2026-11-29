@@ -1,0 +1,83 @@
+# AI_Agent — ghi chú dự án
+
+Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, ARMv7), điều khiển qua Telegram. Chỉ gọi API LLM bên ngoài, không chạy model trên máy. README.md mô tả cho người dùng; file này là ghi chú cho người và Claude làm tiếp dự án.
+
+## Quy ước làm việc với chủ dự án
+- Trả lời bằng tiếng Việt.
+- Commit message **rất ngắn**, **không co-author** (không thêm dòng `Co-Authored-By`). Chỉ commit khi được bảo; push chỉ khi được bảo "push".
+- Không bao giờ đưa khóa/token vào commit, log hay câu trả lời. `config.json` chứa khóa thật, bị `.gitignore`, chmod 600. Chỉ `config.example.json` (placeholder) được commit. Quét khóa trước mỗi commit.
+- Chủ dự án tự deploy lên router. Không tự deploy.
+- Claude (Anthropic) chỉ là provider **để sẵn, đang tắt** (`enabled: false`). Hiện dùng DeepSeek + Cloudflare.
+- Báo cáo trung thực: cái gì đã kiểm chứng, cái gì chưa (ví dụ chưa thử trên router thật, chưa thử CI trên GitHub).
+
+## Phần cứng và ràng buộc
+- Flash trống chỉ ~15 MB, RAM trống ~400 MB. Dữ liệu chạy trong RAM (`/tmp/ai-bot`), mất khi reboot, nên có sao lưu lên Cloudflare KV.
+- Binary release ~1.5 MB (opt-level z, LTO, panic=abort, strip).
+- Không dùng tokio. HTTP đồng bộ bằng `ureq` (rustls/ring), `serde`, `serde_json`, `signal-hook`.
+
+## Kiến trúc
+- Telegram long-poll, whitelist `allowed_chat_ids`, mỗi người một worker thread (tin của một người xử lý theo thứ tự). Offset lưu ra file (giao tối đa một lần).
+- Mỗi câu hỏi qua **một lượt phân loại** (Cloudflare, miễn phí) trả 4 từ: `LABEL TOPIC CODE SEARCH`, ví dụ `technical 3 nocode nosearch`. Rồi chọn model theo tier trong `config.json`:
+  - `classify`, `casual` → Cloudflare `@cf/openai/gpt-oss-20b`
+  - `social`, `technical` → DeepSeek `deepseek-chat`
+  - `research` → DeepSeek `deepseek-reasoner`
+  - Provider tắt thì tier rơi về `social`. `fallback_tier` (mặc định `casual`) để thử lại khi provider lỗi.
+- `casual` gồm chào hỏi, cảm ơn, xã giao ngắn và câu hỏi về chính bot. `casual` không tạo chủ đề và không bị tóm tắt.
+- **Quy tắc code:** không gửi code trừ khi người dùng yêu cầu rõ (tiết kiệm token). Ba lớp: nhãn `code/nocode` của bộ phân loại, câu lệnh hệ thống `NO_CODE_RULE/CODE_RULE`, và `strip_code_blocks` làm lưới an toàn.
+- **Tìm kiếm internet:** dùng công cụ `deepseek_web_search` của DeepSeek (model `deepseek-flash`, tắt thinking). Mỗi câu tìm tốn khoảng 8–13k token. Luôn **hỏi người dùng trước** ("có/không"), trừ lệnh `/search`. Trần `web_search.monthly_limit` (mặc định 30/tháng/người), chỉ tính lượt thật sự chạy. Mọi prompt có "Hôm nay là ngày …", nếu không kết quả tìm bị cũ.
+- **Mỗi câu trả lời kèm dòng cuối** (sau đường kẻ `=====`): model đã trả lời và số token vào/ra. Dòng này không lưu vào lịch sử. Không gồm token của lượt phân loại và tóm tắt.
+- `/usage` hiện quota tháng, số tìm kiếm, và neuron Cloudflare dùng hôm nay (đọc qua GraphQL `aiInferenceAdaptiveGroups`, hạn mức miễn phí 10.000 neuron/ngày, reset 0h UTC; token cần quyền Account Analytics: Read).
+
+## Người dùng và trang cấu hình
+- Whitelist = `users` (enabled) ∪ `allowed_chat_ids`; `users` thắng khi trùng id. Mỗi người có thể có `monthly_quota`, `search_limit` (0 = tắt), `monthly_tokens`, `allow_deep` (`Config::policy`). `allow_deep=false` chặn `/deep` và hạ tier `research` xuống `technical`.
+- Token đếm trong `UserData` (`tokens_in/out`, reset cùng tháng), chỉ tính model trả lời; không tính phân loại/tóm tắt.
+- Trang admin (`src/admin.rs` + `admin.html`, `std::net`, không thêm crate): bind IP LAN, HTTP Basic với `admin.password`, khóa hiện `********` và được ghép lại khi lưu, `Config::parse` kiểm tra trước khi ghi, ghi atomic chmod 600, 5 bản `config.json.bak1..5` xoay vòng, POST đòi header `X-Requested-With`. Config chỉ đọc lúc khởi động nên có nút Khởi động lại (thoát sạch, procd respawn).
+- Xoá dữ liệu người dùng từ trang admin qua `wipe_user`: giữ bộ đếm tháng, lấy `user_lock` (mỗi người một khóa, `handle` cũng giữ) và đẩy KV sau khi xoá.
+- Cấu hình `admin.listen` trên Ubuntu phải là `127.0.0.1:…` (IP của router không bind được). `config.json.*` nằm trong `.gitignore` vì backup chứa khóa.
+
+## Bộ nhớ (src/store.rs)
+- Tách theo **chủ đề**: tối đa 8 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~100 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 30 "facts" về người dùng. Cửa sổ ngữ cảnh 4/6/10 tin theo tier, thêm lượt trao đổi cuối làm lưới an toàn.
+- Chống chủ đề trùng: bộ phân loại thấy danh sách chủ đề hiện có; `titles_similar` (≥2 từ khoá chung và ≥60%) gộp tiêu đề na ná.
+- Nén bộ nhớ khi có 20 tin: giữ 10 tin gần nhất, mỗi chủ đề một lượt gọi LLM. Chủ đề lỗi giữ nguyên tin và lùi lại bằng `compact_retry_at`. Lệnh lỗi được đánh dấu `failed`, không bao giờ đem đi tóm tắt.
+- Sao lưu: file JSON cục bộ + Cloudflare KV key `user_<chat_id>`, gom lại (`backup_interval_secs`=60), đẩy ngay khi nhận SIGTERM (`term_timeout 15` trong procd). Khởi động thì khôi phục từ KV (tối đa 30 lần × 10 giây).
+
+## Cấu trúc thư mục
+- `src/main.rs` — vòng lặp chính, xử lý lệnh, `respond`, nén bộ nhớ, tắt an toàn
+- `src/router.rs` — prompt và phân tích kết quả phân loại
+- `src/llm.rs` — gọi LLM (kind `openai` và `anthropic`), tìm kiếm, đọc `usage`
+- `src/store.rs` — dữ liệu người dùng, chủ đề, lưu file
+- `src/config.rs` — đọc và kiểm tra `config.json`, `Policy` từng người
+- `src/admin.rs`, `src/admin.html` — trang sửa cấu hình, người dùng, backup, xoá dữ liệu
+- `src/telegram.rs`, `src/format.rs` — Telegram (HTML, có dự phòng văn bản thường), cắt tin, bỏ code
+- `src/kv.rs`, `src/backup.rs` — sao lưu KV và gom lịch
+- `src/cfusage.rs` — neuron Cloudflare dùng hôm nay
+- `deploy/ai-bot.init`, `deploy/deploy.sh` — procd và script deploy router
+- `start.sh`, `stop.sh` — chạy/dừng bot để test trên Ubuntu
+- `PlanToDev/` — kế hoạch đã bàn, chưa làm (xem bên dưới)
+
+## Lệnh thường dùng
+```bash
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test                                   # ~122 test, vài test live bị ignore
+cargo test live_web_search -- --ignored --nocapture   # gọi DeepSeek search thật
+cargo test live_labels -- --ignored --nocapture       # phân loại thật trên vài câu mẫu
+cargo test live_neurons -- --ignored --nocapture      # đọc neuron Cloudflare thật
+cargo build --release
+./start.sh   ./stop.sh                      # chạy/dừng bot trên Ubuntu (log /tmp/ai-bot.log)
+```
+Cross-compile ARM: `cargo-zigbuild` + Zig (venv `~/.local/zigenv`), target `armv7-unknown-linux-musleabihf`. Deploy: `deploy/deploy.sh root@<ip-router>`, **dừng bot trên Ubuntu trước** (hai bản cùng token Telegram sẽ tranh nhau tin).
+
+## Việc chưa làm / chưa kiểm chứng
+- Trang admin chưa được thử trên trình duyệt thật (chỉ test đơn vị và curl) và chưa thử trên router. Giới hạn từng người chưa thử với nhiều người Telegram thật.
+- Chưa chạy trên router thật. Chưa thấy CI GitHub Actions chạy lần nào. Chưa thử nhiều người dùng đồng thời. Chưa thử Claude với khóa thật.
+- `config.json` của chủ dự án chưa có `"timezone_offset_hours": 7` (bot đang dùng giờ UTC, "hôm nay" có thể lệch một ngày buổi sáng sớm giờ Việt Nam).
+- Hạn mức tìm kiếm tính riêng từng người, nên tổng chi phí tăng theo số người.
+- Ý định: một kênh dự phòng ngoài Telegram cho người không dùng được Telegram. Hướng đề nghị: trang chat web trên Cloudflare Worker, router hỏi hàng đợi định kỳ (chưa chọn, đang chờ chủ dự án trả lời lý do không dùng được Telegram). Cần tách lớp nhận/gửi tin khỏi Telegram trước.
+- Kế hoạch phát triển: xem `PlanToDev/README.md`. Thứ tự đề nghị: ghi log quyết định (03) → bộ mẫu phân loại (01) → học từ phản hồi `/sai`, `/deep` (02) → đo → tự học thật (04).
+
+## Bài học đã gặp (tránh lặp lại)
+- DeepSeek search tốn 8–13k token mỗi câu, ước lượng ban đầu 500–1500 là sai. Phải thêm ngày hôm nay vào prompt.
+- Bộ phân loại: định nghĩa `casual` từng quá hẹp nên câu "bạn là ai?" đi sang DeepSeek. Mỗi lần sửa `CLASSIFY_PROMPT` cần chạy lại `live_labels`.
+- Test chạy thật tốn token và cần `config.json`, nên đều đánh `#[ignore]`.
+- Dùng cùng một token Telegram ở hai nơi cùng lúc sẽ mất tin.

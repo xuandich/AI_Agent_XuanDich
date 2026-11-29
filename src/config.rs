@@ -66,8 +66,55 @@ pub struct Kv {
     pub api_token: String,
 }
 
+/// One person allowed to use the bot, with optional personal limits (edited on the admin page).
+/// Anyone only listed in `allowed_chat_ids` gets the defaults.
+#[derive(Deserialize, Clone, Debug)]
+pub struct UserCfg {
+    pub chat_id: i64,
+    /// A label for you; the bot never shows it.
+    #[serde(default)]
+    pub name: String,
+    /// false blocks the person without removing their entry or data.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Replies per month; omit to use the global `monthly_quota`.
+    #[serde(default)]
+    pub monthly_quota: Option<u32>,
+    /// Internet searches per month; omit to use `web_search.monthly_limit`. 0 turns them off.
+    #[serde(default)]
+    pub search_limit: Option<u32>,
+    /// Tokens (input + output of the answering model) per month; omit for no cap.
+    #[serde(default)]
+    pub monthly_tokens: Option<u64>,
+    /// false: no `/deep`, and the classifier's "research" tier is downgraded to "technical".
+    #[serde(default = "yes")]
+    pub allow_deep: bool,
+}
+
+/// The limits that apply to one person once the defaults are filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Policy {
+    pub quota: u32,
+    /// Personal search cap; None means the global `web_search.monthly_limit`.
+    pub search_limit: Option<u32>,
+    pub monthly_tokens: Option<u64>,
+    pub allow_deep: bool,
+}
+
+/// Optional web page for editing this config file from the LAN (see `admin.rs`).
+#[derive(Deserialize, Clone)]
+pub struct Admin {
+    /// Address to listen on, e.g. "192.168.1.1:8088". Use the router's LAN IP, never WAN.
+    pub listen: String,
+    /// HTTP Basic password (any user name). Must not be empty.
+    pub password: String,
+}
+
 #[derive(Deserialize)]
 pub struct Config {
+    /// Optional config-editing page; omit to not start it.
+    #[serde(default)]
+    pub admin: Option<Admin>,
     /// Optional Cloudflare KV backup; omit to run local-only.
     #[serde(default)]
     pub kv: Option<Kv>,
@@ -75,7 +122,13 @@ pub struct Config {
     #[serde(default)]
     pub web_search: Option<WebSearch>,
     pub telegram_token: String,
+    /// People with default limits (the older, simpler way to whitelist). `users` wins if both
+    /// name the same chat id.
+    #[serde(default)]
     pub allowed_chat_ids: Vec<i64>,
+    /// People with personal names and limits.
+    #[serde(default)]
+    pub users: Vec<UserCfg>,
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
     #[serde(default = "default_quota")]
@@ -135,7 +188,62 @@ impl Config {
                 cfg.fallback_tier
             ));
         }
+        let mut seen = std::collections::HashSet::new();
+        for u in &cfg.users {
+            if !seen.insert(u.chat_id) {
+                return Err(format!("users: chat_id {} bị trùng", u.chat_id));
+            }
+        }
+        if cfg.allowed_ids().is_empty() {
+            return Err("không có người dùng nào được phép (users / allowed_chat_ids)".to_string());
+        }
+        if let Some(a) = &cfg.admin {
+            if a.password.len() < 8 {
+                return Err("admin.password phải có ít nhất 8 ký tự".to_string());
+            }
+            if a.listen.parse::<std::net::SocketAddr>().is_err() {
+                return Err(format!(
+                    "admin.listen '{}' không phải địa chỉ dạng IP:cổng",
+                    a.listen
+                ));
+            }
+        }
         Ok(cfg)
+    }
+
+    /// Everyone who may use the bot: enabled `users` plus ids only in `allowed_chat_ids`.
+    pub fn allowed_ids(&self) -> Vec<i64> {
+        let mut v: Vec<i64> = self
+            .users
+            .iter()
+            .filter(|u| u.enabled)
+            .map(|u| u.chat_id)
+            .collect();
+        for id in &self.allowed_chat_ids {
+            if !v.contains(id) && !self.users.iter().any(|u| u.chat_id == *id) {
+                v.push(*id);
+            }
+        }
+        v
+    }
+
+    /// Limits for this person, or None if they are not allowed to use the bot.
+    pub fn policy(&self, chat_id: i64) -> Option<Policy> {
+        match self.users.iter().find(|u| u.chat_id == chat_id) {
+            Some(u) if !u.enabled => None,
+            Some(u) => Some(Policy {
+                quota: u.monthly_quota.unwrap_or(self.monthly_quota),
+                search_limit: u.search_limit,
+                monthly_tokens: u.monthly_tokens,
+                allow_deep: u.allow_deep,
+            }),
+            None => self.allowed_chat_ids.contains(&chat_id).then_some(Policy {
+                quota: self.monthly_quota,
+                search_limit: None,
+                monthly_tokens: None,
+                allow_deep: true,
+            }),
+        }
     }
 
     /// Provider/model to retry with after `failed` errored for `tier`; None if there is no
@@ -258,6 +366,52 @@ mod tests {
     fn web_search_needs_a_real_openai_kind_provider() {
         assert!(Config::parse(&sample(r#""web_search":{"provider":"nope"},"#)).is_err());
         assert!(Config::parse(&sample(r#""web_search":{"provider":"claude"},"#)).is_err());
+    }
+
+    #[test]
+    fn users_override_defaults_and_can_be_disabled() {
+        let extra = r#""monthly_quota":100,"users":[
+            {"chat_id":2,"name":"An","monthly_quota":10,"search_limit":0,"monthly_tokens":5000,"allow_deep":false},
+            {"chat_id":3,"enabled":false},{"chat_id":4}],"#;
+        let raw =
+            sample(extra).replace(r#""allowed_chat_ids":[1]"#, r#""allowed_chat_ids":[1,2,3]"#);
+        let c = Config::parse(&raw).unwrap();
+        let mut ids = c.allowed_ids();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 4]); // 3 is disabled even though it is also in allowed_chat_ids
+        let p1 = c.policy(1).unwrap();
+        assert_eq!(
+            (p1.quota, p1.search_limit, p1.monthly_tokens, p1.allow_deep),
+            (100, None, None, true)
+        );
+        let p2 = c.policy(2).unwrap();
+        assert_eq!(
+            (p2.quota, p2.search_limit, p2.monthly_tokens, p2.allow_deep),
+            (10, Some(0), Some(5000), false)
+        );
+        assert!(c.policy(3).is_none());
+        assert_eq!(c.policy(4).unwrap().quota, 100);
+        assert!(c.policy(99).is_none());
+    }
+
+    #[test]
+    fn users_must_be_unique_and_someone_must_be_allowed() {
+        let dup = r#""users":[{"chat_id":5},{"chat_id":5}],"#;
+        assert!(Config::parse(&sample(dup)).is_err());
+        let none = sample("").replace(r#""allowed_chat_ids":[1]"#, r#""allowed_chat_ids":[]"#);
+        assert!(Config::parse(&none).is_err());
+        let off = sample(r#""users":[{"chat_id":1,"enabled":false}],"#);
+        assert!(Config::parse(&off).is_err());
+    }
+
+    #[test]
+    fn admin_section_is_validated() {
+        let ok = r#""admin":{"listen":"127.0.0.1:8088","password":"longenough"},"#;
+        assert!(Config::parse(&sample(ok)).unwrap().admin.is_some());
+        let short = r#""admin":{"listen":"127.0.0.1:8088","password":"abc"},"#;
+        assert!(Config::parse(&sample(short)).is_err());
+        let bad = r#""admin":{"listen":"router:80","password":"longenough"},"#;
+        assert!(Config::parse(&sample(bad)).is_err());
     }
 
     #[test]

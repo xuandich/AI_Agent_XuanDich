@@ -68,9 +68,11 @@ Trong lúc chờ model, bot giữ trạng thái "đang gõ…"; với tier `rese
 
 ### Đa người dùng
 
-- Chỉ các `chat_id` trong `allowed_chat_ids` được trả lời; tin của người khác bị bỏ qua.
+- Chỉ các `chat_id` trong `users` (đang bật) hoặc `allowed_chat_ids` được trả lời; tin của người khác bị bỏ qua. Dữ liệu mỗi người nằm riêng (file `<chat_id>/history.json`, khóa KV `user_<chat_id>`), không lẫn vào nhau.
 - Mỗi user có một thread xử lý riêng: một lượt gọi LLM chậm của người này không làm người khác phải chờ, còn tin của cùng một người vẫn được xử lý đúng thứ tự.
 - Quota theo tháng cho từng user (`monthly_quota`); thời điểm reset tính theo `timezone_offset_hours`.
+- Giới hạn riêng từng người (mục `users`, sửa trên trang cấu hình): số câu, số lượt tìm kiếm, số token mỗi tháng, có cho dùng `/deep` hay không. Ô bỏ trống thì dùng mặc định chung.
+- Token chỉ tính lượt gọi model trả lời (không tính phân loại và tóm tắt), cộng dồn theo tháng cùng quota.
 
 ## Cấu hình
 
@@ -79,7 +81,9 @@ Sao chép `config.example.json` thành `config.json` và điền thông tin. Fil
 | Khóa | Ý nghĩa |
 |---|---|
 | `telegram_token` | Token từ [@BotFather](https://t.me/BotFather) |
-| `allowed_chat_ids` | Danh sách `chat_id` được phép dùng (lấy bằng [@userinfobot](https://t.me/userinfobot)) |
+| `allowed_chat_ids` | Danh sách `chat_id` được phép dùng với giới hạn mặc định (lấy bằng [@userinfobot](https://t.me/userinfobot)). Có thể để trống nếu đã dùng `users` |
+| `users` | Danh sách người dùng có tên và giới hạn riêng: `chat_id`, `name`, `enabled` (mặc định `true`), `monthly_quota`, `search_limit` (0 = tắt tìm kiếm), `monthly_tokens`, `allow_deep` (mặc định `true`). Mục nào bỏ trống thì dùng mặc định chung. Nếu một `chat_id` có ở cả hai nơi thì `users` thắng (nên `enabled: false` chặn được người đó). Phải còn ít nhất một người được phép, `chat_id` không được trùng |
+| `admin` | Trang sửa cấu hình (xem mục "Trang cấu hình"): `listen` (dạng `IP:cổng`) và `password` (tối thiểu 8 ký tự). Bỏ mục này để không mở trang |
 | `data_dir` | Thư mục lưu lịch sử. Trên router nên là `/tmp/ai-bot` (RAM) để không hao flash |
 | `monthly_quota` | Số câu tối đa mỗi user mỗi tháng (mặc định 500) |
 | `backup_interval_secs` | Khoảng cách tối thiểu giữa hai lần đẩy KV của một user (mặc định 60) |
@@ -133,6 +137,17 @@ logread -e ai-bot           # xem log
 
 Vì flash của WRT1200AC nhỏ, dữ liệu hội thoại nằm trong RAM; sau khi reboot bot khôi phục từ KV. Phần chưa kịp sao lưu (tối đa khoảng một khoảng debounce) có thể mất nếu router mất điện đột ngột.
 
+## Trang cấu hình
+
+Thêm vào `config.json` mục `"admin": {"listen": "192.168.1.1:8088", "password": "…"}`, khởi động lại, rồi mở `http://<listen>/` trong trình duyệt (tên đăng nhập tùy ý, mật khẩu là `admin.password`). Trên máy Ubuntu dùng `127.0.0.1:8088`.
+
+- **Biểu mẫu / JSON thô:** sửa mọi trường của `config.json`. Khóa bí mật hiện là `********` và không bao giờ gửi về trình duyệt; để nguyên thì giữ khóa cũ. JSON thô dùng để thêm hoặc xoá mục (provider, tier, `kv`, `web_search`…).
+- **Người dùng:** thêm/bớt người, bật/tắt, giới hạn riêng, xem mức dùng tháng này (câu, lượt tìm, token) và số tin/chủ đề/facts đang nhớ. Có nút xoá hội thoại, xoá facts hoặc xoá hết dữ liệu của một người (có hiệu lực ngay, không hoàn tác; bộ đếm tháng được giữ để không lách được hạn mức).
+- **Backup:** giữ 5 bản gần nhất (`config.json.bak1`…`bak5`). Mỗi lần Lưu hoặc Khôi phục, file cũ tự thành backup mới nhất, nên khôi phục cũng hoàn tác được.
+- Nút **Lưu** kiểm tra bằng đúng bộ kiểm tra lúc khởi động, ghi file kiểu atomic với quyền `600`. Bot chỉ đọc cấu hình lúc khởi động nên cần bấm **Khởi động lại bot** (bot thoát sạch, procd chạy lại; trên Ubuntu phải tự chạy lại `./start.sh`).
+- **Cài đặt gốc** chỉ nạp `config.example.json` vào biểu mẫu (giữ khóa bí mật và mục `admin`), chưa ghi gì cho tới khi bấm Lưu.
+- Bảo mật: chỉ HTTP thường nên chỉ đặt `listen` là IP LAN (không dùng `0.0.0.0`, không mở ra WAN); mật khẩu đi qua mạng không mã hoá. Các thao tác ghi đòi header `X-Requested-With` để chặn gọi chéo trang.
+
 ## Cấu trúc mã nguồn
 
 | File | Vai trò |
@@ -145,13 +160,15 @@ Vì flash của WRT1200AC nhỏ, dữ liệu hội thoại nằm trong RAM; sau 
 | `src/kv.rs` | Đọc/ghi Cloudflare KV |
 | `src/telegram.rs` | Client Telegram (token được che khỏi log, trạng thái "đang gõ") |
 | `src/format.rs` | Chuyển Markdown của model sang HTML Telegram, chia tin dài |
-| `src/config.rs` | Cấu hình, kiểm tra hợp lệ, chọn provider và fallback |
+| `src/config.rs` | Cấu hình, kiểm tra hợp lệ, chọn provider và fallback, giới hạn từng người |
+| `src/admin.rs`, `src/admin.html` | Trang sửa cấu hình qua LAN (không cần SSH) |
 | `deploy/` | Init script procd và script deploy |
 
 ## Bảo mật
 
 - `config.json` chứa khóa thật: không commit, đặt quyền `600`. Nên dùng token Cloudflare với quyền tối thiểu.
 - Token Telegram được che khỏi các thông báo lỗi trong log.
+- Các bản sao lưu `config.json.bak*` cũng chứa khóa thật (đã nằm trong `.gitignore`, quyền `600`).
 - Nếu nghi ngờ một khóa bị lộ, hãy thu hồi (revoke/roll) ngay trên dịch vụ tương ứng.
 
 ## Giới hạn hiện tại

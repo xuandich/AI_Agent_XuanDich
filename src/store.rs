@@ -166,6 +166,11 @@ pub struct UserData {
     /// Searches used this month (each costs a lot of tokens, so they are capped).
     #[serde(default)]
     pub search_used: u32,
+    /// Tokens billed by the answering model this month (classifier and summaries not counted).
+    #[serde(default)]
+    pub tokens_in: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
     /// A question that is waiting for the user's yes/no to an internet search.
     #[serde(default)]
     pub pending_search: Option<PendingSearch>,
@@ -363,6 +368,15 @@ impl UserData {
         *self.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
     }
 
+    pub fn add_tokens(&mut self, input: u64, output: u64) {
+        self.tokens_in += input;
+        self.tokens_out += output;
+    }
+
+    pub fn tokens_total(&self) -> u64 {
+        self.tokens_in + self.tokens_out
+    }
+
     // ---------- compaction ----------
 
     pub fn needs_compaction(&self) -> bool {
@@ -440,6 +454,8 @@ impl UserData {
             self.month = m;
             self.used = 0;
             self.search_used = 0;
+            self.tokens_in = 0;
+            self.tokens_out = 0;
             self.tier_counts.clear();
         }
     }

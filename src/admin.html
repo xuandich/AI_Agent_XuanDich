@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ai-bot – cấu hình</title>
+<style>
+  :root { color-scheme: light dark; --b:#8886; --ac:#2a6df4; }
+  body { font:15px/1.4 system-ui,sans-serif; max-width:820px; margin:0 auto; padding:12px 14px 80px; }
+  h1 { font-size:20px; margin:8px 0; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; align-items:center; }
+  button { font:inherit; padding:6px 12px; border:1px solid var(--b); border-radius:6px; background:#8881; cursor:pointer; }
+  button:hover { border-color:var(--ac); }
+  button.main { background:var(--ac); color:#fff; border-color:var(--ac); }
+  button.warn { border-color:#c33; color:#c33; }
+  .tabs button.on { border-color:var(--ac); font-weight:600; }
+  fieldset { border:1px solid var(--b); border-radius:8px; margin:8px 0; padding:6px 10px 10px; }
+  legend { font-weight:600; padding:0 4px; }
+  label.row { display:flex; gap:8px; align-items:center; margin:4px 0; }
+  label.row span { flex:0 0 190px; overflow-wrap:anywhere; color:#888; }
+  label.row input[type=text], label.row input[type=number], label.row input[type=password] { flex:1; min-width:0; font:inherit; padding:4px 6px; }
+  textarea { width:100%; height:60vh; font:13px/1.4 ui-monospace,monospace; box-sizing:border-box; }
+  #msg { padding:8px 10px; border-radius:6px; margin:8px 0; display:none; white-space:pre-wrap; }
+  #msg.ok { display:block; background:#2a92; } #msg.err { display:block; background:#d332; }
+  table { border-collapse:collapse; width:100%; } td { padding:4px 6px; border-bottom:1px solid var(--b); }
+  small { color:#888; }
+  @media (max-width:560px){ label.row{flex-direction:column;align-items:stretch} label.row span{flex:none} }
+</style>
+</head>
+<body>
+<h1>ai-bot – cấu hình</h1>
+<div class="bar">
+  <button class="main" id="save">Lưu</button>
+  <button id="reload">Khôi phục đã lưu</button>
+  <button id="defaults" class="warn">Cài đặt gốc</button>
+  <button id="restart" class="warn">Khởi động lại bot</button>
+</div>
+<div class="bar tabs">
+  <button id="t-form" class="on">Biểu mẫu</button>
+  <button id="t-raw">JSON thô</button>
+  <button id="t-users">Người dùng</button>
+  <button id="t-bak">Backup</button>
+</div>
+<div id="msg"></div>
+<div id="v-form"></div>
+<div id="v-raw" hidden><textarea id="raw" spellcheck="false"></textarea>
+  <small>Dùng để thêm/xoá mục (provider, tier, kv, web_search, admin…). Khóa bí mật hiện là ******** – giữ nguyên nếu không đổi.</small></div>
+<div id="v-users" hidden>
+  <div class="bar"><button class="main" id="saveusers">Lưu người dùng</button>
+  <button id="adduser">+ Thêm người</button><button id="reloadusers">Nạp lại</button></div>
+  <small id="udef"></small>
+  <div id="ulist"></div>
+  <small>Ô để trống = dùng mặc định chung. Giới hạn tìm kiếm 0 = tắt tìm kiếm cho người đó. “Tắt” chặn người đó nhưng giữ dữ liệu.
+  Lưu chỉ ghi file (cần Khởi động lại để áp dụng). Các nút Xoá có hiệu lực ngay và không hoàn tác được; bộ đếm tháng được giữ nguyên.</small>
+</div>
+<div id="v-bak" hidden>
+  <div class="bar"><button id="mkbak">Tạo backup bây giờ</button>
+  <small>Giữ 5 bản gần nhất. Mỗi lần Lưu hoặc Khôi phục, file cũ tự thành backup mới nhất.</small></div>
+  <table id="baklist"></table>
+</div>
+<p><small>Lưu chỉ ghi file; bot chỉ đọc cấu hình lúc khởi động nên cần bấm “Khởi động lại bot” để áp dụng.
+“Cài đặt gốc” nạp mẫu mặc định vào biểu mẫu (khóa bí mật và mục admin hiện tại được giữ lại) và chưa ghi gì cho tới khi bạn bấm Lưu.</small></p>
+<script>
+const $ = id => document.getElementById(id);
+const H = {'X-Requested-With': 'admin'};
+const SECRET = /token|api_key|password/;
+let getter = null, mode = 'form';
+
+function msg(text, ok) { const m = $('msg'); m.textContent = text; m.className = ok ? 'ok' : 'err'; }
+function clearMsg() { $('msg').className = ''; }
+
+function build(v, key, parent) {
+  if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+    const fs = document.createElement('fieldset');
+    if (key !== null) { const lg = document.createElement('legend'); lg.textContent = key; fs.appendChild(lg); }
+    const kids = Object.entries(v).map(([k, x]) => [k, build(x, k, fs)]);
+    parent.appendChild(fs);
+    return () => Object.fromEntries(kids.map(([k, g]) => [k, g()]));
+  }
+  if (Array.isArray(v) && v.some(x => x !== null && typeof x === 'object')) {
+    const note = document.createElement('div'); note.className = 'row';
+    note.textContent = key + ': sửa ở tab “Người dùng” hoặc “JSON thô”';
+    parent.appendChild(note);
+    return () => v;
+  }
+  const row = document.createElement('label'); row.className = 'row';
+  const name = document.createElement('span'); name.textContent = key; row.appendChild(name);
+  const inp = document.createElement('input');
+  let get;
+  if (typeof v === 'boolean') { inp.type = 'checkbox'; inp.checked = v; get = () => inp.checked; }
+  else if (typeof v === 'number') { inp.type = 'number'; inp.step = 'any'; inp.value = v; get = () => Number(inp.value); }
+  else if (Array.isArray(v)) {
+    const nums = v.length > 0 && v.every(x => typeof x === 'number');
+    inp.type = 'text'; inp.value = v.join(', ');
+    get = () => { const p = inp.value.split(',').map(s => s.trim()).filter(Boolean); return nums ? p.map(Number) : p; };
+  } else {
+    inp.type = SECRET.test(key) ? 'password' : 'text'; inp.value = v ?? '';
+    if (SECRET.test(key)) inp.autocomplete = 'new-password';
+    get = () => inp.value;
+  }
+  row.appendChild(inp); parent.appendChild(row);
+  return get;
+}
+
+function showForm(obj) {
+  const root = $('v-form'); root.textContent = '';
+  getter = build(obj, null, root);
+  $('raw').value = JSON.stringify(obj, null, 2);
+}
+function current() {                       // the object as edited in the active view
+  if (mode === 'raw') return JSON.parse($('raw').value);
+  return getter();
+}
+function show(obj) { showForm(obj); }
+
+async function api(path, method, body) {
+  const r = await fetch(path, {method: method || 'GET', headers: method === 'POST' ? H : {}, body});
+  const t = await r.text();
+  if (!r.ok) throw new Error(t);
+  return t;
+}
+
+async function load(path) {
+  try { show(JSON.parse(await api(path))); clearMsg(); }
+  catch (e) { msg('Lỗi: ' + e.message, false); }
+}
+
+function setMode(m) {
+  if (m === 'raw' && mode === 'form') { try { $('raw').value = JSON.stringify(getter(), null, 2); } catch (e) {} }
+  if (m === 'form' && mode === 'raw') {
+    try { showForm(JSON.parse($('raw').value)); } catch (e) { msg('JSON thô sai: ' + e.message, false); return; }
+  }
+  mode = m;
+  for (const k of ['form', 'raw', 'users', 'bak']) { $('v-' + k).hidden = k !== m; $('t-' + k).classList.toggle('on', k === m); }
+  if (m === 'bak') loadBackups();
+  if (m === 'users') loadUsers();
+}
+
+const fmt = n => Number(n).toLocaleString('vi-VN');
+let userRows = [];     // {el, get}
+
+function numField(label, value, placeholder) {
+  const l = document.createElement('label'); l.className = 'row';
+  const sp = document.createElement('span'); sp.textContent = label; l.appendChild(sp);
+  const i = document.createElement('input'); i.type = 'number'; i.min = 0; i.step = 1;
+  i.value = value ?? ''; i.placeholder = placeholder; l.appendChild(i);
+  return [l, () => i.value === '' ? null : Number(i.value)];
+}
+function boolField(label, value) {
+  const l = document.createElement('label'); l.className = 'row';
+  const sp = document.createElement('span'); sp.textContent = label; l.appendChild(sp);
+  const i = document.createElement('input'); i.type = 'checkbox'; i.checked = value; l.appendChild(i);
+  return [l, () => i.checked];
+}
+function btn(text, fn, cls) {
+  const b = document.createElement('button'); b.textContent = text; b.onclick = fn;
+  if (cls) b.className = cls; return b;
+}
+
+function userCard(u, defs) {
+  const fs = document.createElement('fieldset');
+  const lg = document.createElement('legend'); fs.appendChild(lg);
+  const [nameL, name] = (() => {
+    const l = document.createElement('label'); l.className = 'row';
+    const sp = document.createElement('span'); sp.textContent = 'Tên gợi nhớ'; l.appendChild(sp);
+    const i = document.createElement('input'); i.type = 'text'; i.value = u.name || ''; l.appendChild(i);
+    return [l, () => i.value.trim()];
+  })();
+  const [idL, id] = numField('Chat ID', u.chat_id, 'số chat id Telegram');
+  const [enL, enabled] = boolField('Được dùng bot', u.enabled);
+  const [qL, quota] = numField('Câu/tháng', u.monthly_quota, 'mặc định ' + defs.monthly_quota);
+  const [sL, search] = numField('Tìm kiếm/tháng', u.search_limit, defs.search_limit == null ? 'tìm kiếm chưa bật' : 'mặc định ' + defs.search_limit);
+  const [tL, tokens] = numField('Token/tháng', u.monthly_tokens, 'không giới hạn');
+  const [dL, deep] = boolField('Cho dùng /deep', u.allow_deep);
+  [nameL, idL, enL, qL, sL, tL, dL].forEach(x => fs.appendChild(x));
+  const st = u.stats || {};
+  const info = document.createElement('div'); info.className = 'row';
+  const tiers = Object.entries(st.tier_counts || {}).map(([k, n]) => k + ' ' + n).join(' · ');
+  info.textContent = 'Tháng ' + (st.month || '?') + ': ' + fmt(st.used || 0) + ' câu, ' + fmt(st.search_used || 0) + ' lượt tìm, '
+    + fmt((st.tokens_in || 0) + (st.tokens_out || 0)) + ' token (' + fmt(st.tokens_in || 0) + ' vào + ' + fmt(st.tokens_out || 0) + ' ra)'
+    + (tiers ? ' · ' + tiers : '') + ' | đang nhớ: ' + (st.messages || 0) + ' tin, ' + (st.topics || 0) + ' chủ đề, ' + (st.facts || 0) + ' facts';
+  fs.appendChild(info);
+  const bar = document.createElement('div'); bar.className = 'bar';
+  const uid = () => id();
+  const wipe = (kind, what) => async () => {
+    if (!confirm('Xoá ' + what + ' của chat ' + uid() + '? Không hoàn tác được.')) return;
+    try { msg(await api('/api/user-wipe', 'POST', JSON.stringify({chat_id: uid(), kind})), true); loadUsers(); }
+    catch (e) { msg('Lỗi: ' + e.message, false); }
+  };
+  bar.appendChild(btn('Xoá hội thoại', wipe('conversation', 'hội thoại và chủ đề'), 'warn'));
+  bar.appendChild(btn('Xoá thông tin bot nhớ', wipe('facts', 'thông tin bot đã nhớ (facts)'), 'warn'));
+  bar.appendChild(btn('Xoá hết dữ liệu', wipe('all', 'toàn bộ dữ liệu hội thoại và facts'), 'warn'));
+  bar.appendChild(btn('Bỏ khỏi danh sách', () => { fs.remove(); userRows = userRows.filter(r => r.el !== fs); }));
+  fs.appendChild(bar);
+  const refreshLegend = () => { lg.textContent = (name() || 'Người dùng') + ' · ' + (id() ?? '?'); };
+  refreshLegend(); fs.addEventListener('input', refreshLegend);
+  return {el: fs, get: () => ({chat_id: id(), name: name(), enabled: enabled(), monthly_quota: quota(),
+    search_limit: search(), monthly_tokens: tokens(), allow_deep: deep()})};
+}
+
+async function loadUsers() {
+  const box = $('ulist'); box.textContent = ''; userRows = [];
+  try {
+    const d = JSON.parse(await api('/api/users'));
+    $('udef').textContent = 'Mặc định chung: ' + d.defaults.monthly_quota + ' câu/tháng; tìm kiếm '
+      + (d.defaults.search_limit == null ? 'chưa bật' : d.defaults.search_limit + '/tháng') + '. Giới hạn đang áp dụng là của lần khởi động gần nhất.';
+    for (const u of d.users) { const c = userCard(u, d.defaults); userRows.push(c); box.appendChild(c.el); }
+    window._udefs = d.defaults;
+    clearMsg();
+  } catch (e) { msg('Lỗi: ' + e.message, false); }
+}
+
+$('adduser').onclick = () => {
+  const c = userCard({chat_id: null, name: '', enabled: true, allow_deep: true}, window._udefs || {monthly_quota: '?'});
+  userRows.push(c); $('ulist').appendChild(c.el);
+};
+$('reloadusers').onclick = () => loadUsers();
+$('saveusers').onclick = async () => {
+  const list = userRows.map(r => r.get());
+  if (list.some(u => u.chat_id === null || !Number.isInteger(u.chat_id))) return msg('Mỗi người cần một Chat ID là số nguyên.', false);
+  try { msg(await api('/api/users', 'POST', JSON.stringify(list)), true); loadUsers(); }
+  catch (e) { msg('Không lưu được: ' + e.message, false); }
+};
+
+async function loadBackups() {
+  const t = $('baklist'); t.textContent = '';
+  try {
+    const list = JSON.parse(await api('/api/backups'));
+    if (!list.length) { t.innerHTML = ''; const r = t.insertRow(); r.insertCell().textContent = 'Chưa có backup.'; return; }
+    for (const b of list) {
+      const r = t.insertRow();
+      r.insertCell().textContent = b.name.replace('bak', '#');
+      r.insertCell().textContent = new Date(b.time * 1000).toLocaleString('vi-VN');
+      r.insertCell().textContent = b.bytes + ' B';
+      const btn = document.createElement('button'); btn.textContent = 'Khôi phục';
+      btn.onclick = () => restoreBackup(b.name);
+      r.insertCell().appendChild(btn);
+    }
+  } catch (e) { msg('Lỗi: ' + e.message, false); }
+}
+
+async function restoreBackup(name) {
+  if (!confirm('Ghi đè cấu hình hiện tại bằng backup ' + name + '? (cấu hình hiện tại sẽ thành backup #1)')) return;
+  try { msg(await api('/api/restore', 'POST', name), true); await loadBackups(); await load('/api/config'); }
+  catch (e) { msg('Lỗi: ' + e.message, false); }
+}
+
+$('t-form').onclick = () => setMode('form');
+$('t-raw').onclick = () => setMode('raw');
+$('t-bak').onclick = () => setMode('bak');
+$('t-users').onclick = () => setMode('users');
+
+$('save').onclick = async () => {
+  let obj;
+  try { obj = current(); } catch (e) { return msg('Dữ liệu sai: ' + e.message, false); }
+  try { msg(await api('/api/config', 'POST', JSON.stringify(obj)), true); await load('/api/config'); }
+  catch (e) { msg('Không lưu được: ' + e.message, false); }
+};
+$('reload').onclick = () => { if (confirm('Bỏ các thay đổi chưa lưu và nạp lại từ file?')) load('/api/config'); };
+$('defaults').onclick = () => {
+  if (confirm('Nạp cài đặt gốc vào biểu mẫu? (chưa ghi cho tới khi bấm Lưu)')) {
+    load('/api/default').then(() => msg('Đã nạp cài đặt gốc vào biểu mẫu. Bấm Lưu để ghi, hoặc “Khôi phục đã lưu” để hủy.', true));
+  }
+};
+$('mkbak').onclick = async () => {
+  try { msg(await api('/api/backup', 'POST', ''), true); loadBackups(); } catch (e) { msg('Lỗi: ' + e.message, false); }
+};
+$('restart').onclick = async () => {
+  if (!confirm('Khởi động lại bot? Bot sẽ tạm ngừng trả lời vài giây.')) return;
+  try { await api('/api/restart', 'POST', ''); } catch (e) { return msg('Lỗi: ' + e.message, false); }
+  msg('Đang khởi động lại…', true);
+  const t0 = Date.now(); let down = false;
+  const poll = async () => {
+    try { await api('/api/config'); if (down) return msg('Bot đã chạy lại.', true); }
+    catch (e) { down = true; }
+    if (Date.now() - t0 > 90000) return msg(down ? 'Quá 90 giây chưa thấy bot chạy lại (nếu chạy tay trên Ubuntu thì tự chạy ./start.sh).' : 'Bot có vẻ chưa tắt.', false);
+    setTimeout(poll, 2000);
+  };
+  setTimeout(poll, 1500);
+};
+
+load('/api/config');
+</script>
+</body>
+</html>
