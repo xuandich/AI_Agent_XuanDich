@@ -5,13 +5,13 @@
   ],
   "data_dir": "./data",
   "monthly_quota": 500,
-  "monthly_budget_usd": 0,
+  "monthly_budget_usd": 2,
   "pricing": {
     "deepseek-chat": { "input": 0, "output": 0 },
     "deepseek-reasoner": { "input": 0, "output": 0 },
     "deepseek-flash": { "input": 0, "output": 0 },
-    "claude-haiku-5-5": { "input": 0, "output": 0 },
-    "claude-sonnet-5-5": { "input": 0, "output": 0 }
+    "claude-haiku-5-5": { "input": 0.1, "output": 0.5 },
+    "claude-sonnet-5-5": { "input": 2, "output": 10 }
   },
   "backup_interval_secs": 60,
   "fallback_tier": "casual",
@@ -22,8 +22,8 @@
     "api_token": "CF_API_TOKEN_WITH_WORKERS_KV_EDIT"
   },
   "web_search": {
-    "provider": "deepseek",
-    "model": "deepseek-flash",
+    "provider": "claude",
+    "model": "claude-haiku-5-5",
     "monthly_limit": 30
   },
   "providers": {
@@ -40,7 +40,7 @@
     "claude": {
       "kind": "anthropic",
       "base_url": "https://api.anthropic.com",
-      "api_key": "",
+      "api_key": "ANTHROPIC_KEY",
       "enabled": false
     }
   },
@@ -62,8 +62,9 @@
       "model": "deepseek-chat"
     },
     "research": {
-      "provider": "deepseek",
-      "model": "deepseek-reasoner",
+      "provider": "claude",
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
       "max_tokens": 8192
     }
   }

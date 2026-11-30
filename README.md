@@ -83,14 +83,14 @@ Sao chép `config.example.json` thành `config.json` và điền thông tin. Fil
 | `telegram_token` | Token từ [@BotFather](https://t.me/BotFather) |
 | `allowed_chat_ids` | Danh sách `chat_id` được phép dùng với giới hạn mặc định (lấy bằng [@userinfobot](https://t.me/userinfobot)). Có thể để trống nếu đã dùng `users` |
 | `users` | Danh sách người dùng có tên và giới hạn riêng: `chat_id`, `name`, `enabled` (mặc định `true`), `monthly_quota`, `search_limit` (0 = không giới hạn), `monthly_tokens` (0 hoặc bỏ trống = không giới hạn), `monthly_budget_usd` (hạn mức chi phí ước tính; trống = mặc định chung, 0 = không giới hạn), `allow_deep` (mặc định `true`). Mục nào bỏ trống thì dùng mặc định chung. Nếu một `chat_id` có ở cả hai nơi thì `users` thắng (nên `enabled: false` chặn được người đó). Phải còn ít nhất một người được phép, `chat_id` không được trùng |
-| `admin` | Trang sửa cấu hình (xem mục "Trang cấu hình"): `listen` (dạng `IP:cổng`) và `password` (tối thiểu 8 ký tự). Bỏ mục này để không mở trang |
+| `admin` | Trang sửa cấu hình (xem mục "Trang cấu hình"): `listen` (dạng `IP:cổng`, hoặc danh sách `["IP1:cổng", "IP2:cổng"]` để nghe trên nhiều địa chỉ của router; địa chỉ nào chưa bind được, ví dụ giao diện VPN lên sau khi bot khởi động, thì được thử lại mỗi 15 giây và ghi log) và `password` (tối thiểu 8 ký tự). Bỏ mục này để không mở trang |
 | `data_dir` | Thư mục lưu lịch sử. Trên router nên là `/tmp/ai-bot` (RAM) để không hao flash |
 | `monthly_quota` | Số câu tối đa mỗi user mỗi tháng (mặc định 500; `0` = không giới hạn) |
 | `monthly_budget_usd`, `pricing` | Hạn mức chi phí ước tính mỗi user mỗi tháng (USD; `0` = không giới hạn). Bot tự tính từ token từng model nhân giá trong `pricing` (USD cho 1 triệu token, `input`/`output`, điền tay theo bảng giá nhà cung cấp). Model không có trong `pricing` tính là miễn phí (Cloudflare) |
 | `backup_interval_secs` | Khoảng cách tối thiểu giữa hai lần đẩy KV của một user (mặc định 60) |
 | `fallback_tier` | Tier dùng để thử lại khi provider chính lỗi (mặc định `casual`) |
 | `timezone_offset_hours` | Lệch múi giờ so với UTC để tính reset quota (Việt Nam: `7`, mặc định `0`) |
-| `web_search` | Tìm kiếm internet bằng DeepSeek: `provider` (provider DeepSeek ở mục `providers`), `model` (mặc định `deepseek-flash`), `monthly_limit` (số lượt mỗi người mỗi tháng, mặc định 30; `0` = không giới hạn). Bỏ mục này để không bao giờ tìm |
+| `web_search` | Tìm kiếm internet: `provider` (DeepSeek kiểu `openai`, hoặc Claude kiểu `anthropic` dùng công cụ tìm kiếm của Anthropic, tối đa 2 lượt mỗi câu), `model` (mặc định `deepseek-flash`; với Claude đặt ví dụ `claude-haiku-5-5`), `monthly_limit` (số lượt mỗi người mỗi tháng, mặc định 30; `0` = không giới hạn). Bỏ mục này để không bao giờ tìm |
 | `kv` | Cloudflare KV: `account_id`, `namespace_id`, `api_token`. Bỏ mục này để chạy chỉ với dữ liệu local |
 | `providers` | Danh sách provider: `kind` (`openai` hoặc `anthropic`), `base_url`, `api_key`, `enabled` |
 | `tiers` | Gán `provider` và `model` cho `classify`, `casual`, `social`, `technical`, `research`. Có thể thêm `max_tokens` cho từng tier (mặc định 1024 / 1024 / 2048 / 4096 / 8192); model suy luận dùng một phần số này để "suy nghĩ", đặt quá thấp sẽ không ra đáp án |

@@ -62,14 +62,63 @@ impl Resp {
     }
 }
 
-/// Start the server thread. Fails (so the bot can say why) if the address cannot be bound.
-pub fn spawn(listen: &str, ctx: Ctx) -> Result<(), String> {
-    let listener = TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
-    if listen.starts_with("0.0.0.0") || listen.starts_with("[::]") {
-        eprintln!("CẢNH BÁO: trang admin nghe trên mọi giao diện ({listen}); nên dùng IP LAN");
+/// How often an address that could not be bound yet (e.g. a VPN interface that comes up after
+/// the bot) is tried again.
+const REBIND_EVERY: Duration = Duration::from_secs(15);
+
+/// What `spawn` did: addresses it listens on now, and ones it keeps retrying in the background.
+pub struct Spawned {
+    pub bound: Vec<String>,
+    pub pending: Vec<String>,
+}
+
+/// Start the server on every address in `listen`. A router often has several LAN addresses and
+/// one (ZeroTier, VPN) may only appear after boot, so an address that cannot be bound is retried
+/// every `REBIND_EVERY` instead of being given up. Errors only if `listen` is empty.
+pub fn spawn(listen: &[&str], ctx: Ctx) -> Result<Spawned, String> {
+    if listen.is_empty() {
+        return Err("không có địa chỉ nào để nghe".to_string());
     }
     let ctx = Arc::new(ctx);
     let active = Arc::new(AtomicUsize::new(0));
+    let mut out = Spawned {
+        bound: vec![],
+        pending: vec![],
+    };
+    for addr in listen {
+        match TcpListener::bind(addr) {
+            Ok(l) => {
+                warn_if_wildcard(addr);
+                out.bound.push(addr.to_string());
+                accept_loop(l, ctx.clone(), active.clone());
+            }
+            Err(e) => {
+                eprintln!("trang cấu hình: chưa nghe được {addr} ({e}), sẽ thử lại");
+                out.pending.push(addr.to_string());
+                let (addr, ctx, active) = (addr.to_string(), ctx.clone(), active.clone());
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(REBIND_EVERY);
+                    if let Ok(l) = TcpListener::bind(&addr) {
+                        eprintln!("trang cấu hình: http://{addr}/ (đã nghe được)");
+                        warn_if_wildcard(&addr);
+                        accept_loop(l, ctx, active);
+                        return;
+                    }
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn warn_if_wildcard(addr: &str) {
+    if addr.starts_with("0.0.0.0") || addr.starts_with("[::]") {
+        eprintln!("CẢNH BÁO: trang admin nghe trên mọi giao diện ({addr}); nên dùng IP LAN");
+    }
+}
+
+/// Serve connections from `listener` on a new thread.
+fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>, active: Arc<AtomicUsize>) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -83,7 +132,6 @@ pub fn spawn(listen: &str, ctx: Ctx) -> Result<(), String> {
             });
         }
     });
-    Ok(())
 }
 
 fn serve(stream: TcpStream, ctx: &Ctx) {
@@ -836,5 +884,16 @@ mod tests {
         let h = hdr(Some("hunter2hunter2"), false);
         let r = route(&c, "GET", "/api/balance", &h, b"");
         assert_eq!((r.status, r.body.as_str()), (200, "DeepSeek còn: 1.00 USD"));
+    }
+
+    #[test]
+    fn spawn_binds_what_it_can_and_keeps_retrying_the_rest() {
+        // port 0 = any free port; 192.0.2.123 is not an address of this machine
+        let r = spawn(&["127.0.0.1:0", "192.0.2.123:1"], ctx("spawn1")).unwrap();
+        assert_eq!(r.bound, vec!["127.0.0.1:0".to_string()]);
+        assert_eq!(r.pending, vec!["192.0.2.123:1".to_string()]);
+        let none = spawn(&["192.0.2.123:1"], ctx("spawn2")).unwrap();
+        assert!(none.bound.is_empty() && none.pending.len() == 1);
+        assert!(spawn(&[], ctx("spawn3")).is_err());
     }
 }

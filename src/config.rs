@@ -44,12 +44,18 @@ pub struct Tier {
     /// Output token budget; reasoning models spend part of it on thinking. See `Config::max_tokens`.
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// How hard an Anthropic model thinks: "low", "medium", "high", "xhigh" or "max". Omit for
+    /// the model's own default. Ignored by other providers.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
-/// DeepSeek's server-side web search (`deepseek_web_search`), used only after the user agrees.
+/// The provider's server-side web search (DeepSeek's `deepseek_web_search` or Anthropic's
+/// `web_search`), used only after the user agrees.
 #[derive(Deserialize, Clone)]
 pub struct WebSearch {
-    /// An "openai"-kind provider that is DeepSeek.
+    /// An "openai"-kind provider that is DeepSeek, or an "anthropic"-kind one (then set
+    /// `model` to a Claude model such as claude-haiku-5-5).
     pub provider: String,
     /// The docs name `deepseek-flash` for the web tools.
     #[serde(default = "default_search_model")]
@@ -122,11 +128,29 @@ impl Price {
     }
 }
 
+/// One `IP:port` or several (`"listen": "192.168.1.1:8088"` or `["192.168.1.1:8088", "10.0.0.1:8088"]`).
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum Listen {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Listen {
+    pub fn addrs(&self) -> Vec<&str> {
+        match self {
+            Listen::One(a) => vec![a.as_str()],
+            Listen::Many(v) => v.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
 /// Optional web page for editing this config file from the LAN (see `admin.rs`).
 #[derive(Deserialize, Clone)]
 pub struct Admin {
-    /// Address to listen on, e.g. "192.168.1.1:8088". Use the router's LAN IP, never WAN.
-    pub listen: String,
+    /// Address to listen on, e.g. "192.168.1.1:8088", or a list of them to answer on several
+    /// router addresses. Use LAN IPs, never WAN.
+    pub listen: Listen,
     /// HTTP Basic password (any user name). Must not be empty.
     pub password: String,
 }
@@ -183,6 +207,13 @@ impl Config {
     pub fn parse(raw: &str) -> Result<Config, String> {
         let cfg: Config = serde_json::from_str(raw).map_err(|e| format!("parse: {e}"))?;
         for (name, t) in &cfg.tiers {
+            if let Some(e) = t.effort.as_deref() {
+                if !["low", "medium", "high", "xhigh", "max"].contains(&e) {
+                    return Err(format!(
+                        "tier '{name}': effort '{e}' không hợp lệ (low, medium, high, xhigh, max)"
+                    ));
+                }
+            }
             if !cfg.providers.contains_key(&t.provider) {
                 return Err(format!(
                     "tier '{name}' dùng provider không tồn tại: {}",
@@ -203,8 +234,11 @@ impl Config {
                         ws.provider
                     ))
                 }
-                Some(p) if p.kind != "openai" => {
-                    return Err("web_search cần provider kiểu 'openai' (DeepSeek)".to_string())
+                Some(p) if !["openai", "anthropic"].contains(&p.kind.as_str()) => {
+                    return Err(
+                        "web_search cần provider kiểu 'openai' (DeepSeek) hoặc 'anthropic'"
+                            .to_string(),
+                    )
                 }
                 Some(_) => {}
             }
@@ -240,11 +274,16 @@ impl Config {
             if a.password.len() < 8 {
                 return Err("admin.password phải có ít nhất 8 ký tự".to_string());
             }
-            if a.listen.parse::<std::net::SocketAddr>().is_err() {
-                return Err(format!(
-                    "admin.listen '{}' không phải địa chỉ dạng IP:cổng",
-                    a.listen
-                ));
+            let addrs = a.listen.addrs();
+            if addrs.is_empty() {
+                return Err("admin.listen không được để trống".to_string());
+            }
+            for l in addrs {
+                if l.parse::<std::net::SocketAddr>().is_err() {
+                    return Err(format!(
+                        "admin.listen '{l}' không phải địa chỉ dạng IP:cổng"
+                    ));
+                }
             }
         }
         Ok(cfg)
@@ -309,6 +348,11 @@ impl Config {
         let ws = self.web_search.as_ref()?;
         let p = self.providers.get(&ws.provider).filter(|p| p.enabled)?;
         Some((p, ws.model.as_str(), ws.monthly_limit))
+    }
+
+    /// The tier's thinking effort, if set.
+    pub fn effort(&self, tier: &str) -> Option<&str> {
+        self.tiers[tier].effort.as_deref()
     }
 
     /// Output token budget for a tier: the configured value, else a default sized for the tier
@@ -412,7 +456,11 @@ mod tests {
     #[test]
     fn web_search_needs_a_real_openai_kind_provider() {
         assert!(Config::parse(&sample(r#""web_search":{"provider":"nope"},"#)).is_err());
-        assert!(Config::parse(&sample(r#""web_search":{"provider":"claude"},"#)).is_err());
+        // a Claude provider is fine too (Anthropic's own search tool)
+        assert!(Config::parse(&sample(
+            r#""web_search":{"provider":"claude","model":"m"},"#
+        ))
+        .is_ok());
     }
 
     #[test]
@@ -465,6 +513,17 @@ mod tests {
         assert!(Config::parse(&sample(short)).is_err());
         let bad = r#""admin":{"listen":"router:80","password":"longenough"},"#;
         assert!(Config::parse(&sample(bad)).is_err());
+        // several addresses, each checked
+        let two = r#""admin":{"listen":["192.168.2.1:8088","192.168.191.2:8088"],"password":"longenough"},"#;
+        let c = Config::parse(&sample(two)).unwrap();
+        assert_eq!(
+            c.admin.unwrap().listen.addrs(),
+            ["192.168.2.1:8088", "192.168.191.2:8088"]
+        );
+        let one_bad = r#""admin":{"listen":["192.168.2.1:8088","nope"],"password":"longenough"},"#;
+        assert!(Config::parse(&sample(one_bad)).is_err());
+        let none = r#""admin":{"listen":[],"password":"longenough"},"#;
+        assert!(Config::parse(&sample(none)).is_err());
     }
 
     #[test]
@@ -484,5 +543,21 @@ mod tests {
         assert_eq!(c.policy(3).unwrap().budget_usd, Some(2.5)); // global default
         assert!((c.pricing["m"].cost(1_000_000, 100_000) - 4.5).abs() < 1e-9);
         assert!(Config::parse(&sample(r#""monthly_budget_usd":-1,"#)).is_err());
+    }
+
+    #[test]
+    fn tier_effort_is_optional_and_validated() {
+        let c = Config::parse(&sample("")).unwrap();
+        assert_eq!(c.effort("research"), None);
+        let with = sample("").replace(
+            r#""research":{"provider":"ds","model":"m"}"#,
+            r#""research":{"provider":"ds","model":"m","effort":"medium"}"#,
+        );
+        assert_eq!(
+            Config::parse(&with).unwrap().effort("research"),
+            Some("medium")
+        );
+        let bad = with.replace("medium", "ultra");
+        assert!(Config::parse(&bad).is_err());
     }
 }

@@ -713,12 +713,12 @@ fn ask(
     max_tokens: u32,
 ) -> Result<(String, llm::Usage, String), String> {
     let (p, model) = cfg.resolve(tier);
-    match llm::chat_usage(p, model, msgs, max_tokens) {
+    match llm::chat_usage(p, model, msgs, max_tokens, cfg.effort(tier)) {
         Ok((t, u)) => Ok((t, u, model.to_string())),
         Err(e) => match cfg.fallback_for(tier, p) {
             Some((fp, fm)) => {
                 eprintln!("{model} lỗi ({e}), thử lại bằng model dự phòng {fm}");
-                llm::chat_usage(fp, fm, msgs, max_tokens)
+                llm::chat_usage(fp, fm, msgs, max_tokens, None)
                     .map(|(t, u)| (t, u, fm.to_string()))
                     .map_err(|e2| format!("{e}; dự phòng: {e2}"))
             }
@@ -785,8 +785,12 @@ fn start_admin(app: &Arc<App>, config_path: &str) {
             balance::deepseek_line(p)
         }),
     };
-    match admin::spawn(&a.listen, ctx) {
-        Ok(()) => eprintln!("trang cấu hình: http://{}/", a.listen),
+    match admin::spawn(&a.listen.addrs(), ctx) {
+        Ok(r) => {
+            for addr in r.bound {
+                eprintln!("trang cấu hình: http://{addr}/");
+            }
+        }
         Err(e) => eprintln!("không mở được trang cấu hình: {e}"),
     }
 }
@@ -1479,6 +1483,15 @@ Nguồn:
     fn live_web_search_returns_text_sources_and_a_search_count() {
         let cfg = Config::load("config.json").expect("config.json");
         let (p, model, _) = cfg.search_provider().expect("web_search is not configured");
+        // CLAUDE_SEARCH_MODEL=claude-haiku-5-5 tries Anthropic's search with the `claude` provider
+        let claude_model = std::env::var("CLAUDE_SEARCH_MODEL").ok();
+        let (p, model) = match &claude_model {
+            Some(m) => (
+                cfg.providers.get("claude").expect("provider claude"),
+                m.as_str(),
+            ),
+            None => (p, model),
+        };
         let msgs = [
             Msg::new("system", "Hôm nay là ngày 28/11/2026."),
             Msg::new(

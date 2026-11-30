@@ -25,21 +25,24 @@ pub struct Usage {
 }
 
 pub fn chat(p: &Provider, model: &str, msgs: &[Msg], max_tokens: u32) -> Result<String, String> {
-    chat_usage(p, model, msgs, max_tokens).map(|(t, _)| t)
+    chat_usage(p, model, msgs, max_tokens, None).map(|(t, _)| t)
 }
 
+/// `effort` ("low" | "medium" | "high" | …) is sent only to Anthropic models, which use it to
+/// decide how long to think; other providers ignore it.
 pub fn chat_usage(
     p: &Provider,
     model: &str,
     msgs: &[Msg],
     max_tokens: u32,
+    effort: Option<&str>,
 ) -> Result<(String, Usage), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(90))
         .build();
     match p.kind.as_str() {
         "openai" => openai(&agent, p, model, msgs, max_tokens),
-        "anthropic" => anthropic(&agent, p, model, msgs, max_tokens),
+        "anthropic" => anthropic(&agent, p, model, msgs, max_tokens, effort),
         k => Err(format!("provider kind không hỗ trợ: {k}")),
     }
 }
@@ -94,19 +97,14 @@ fn anthropic(
     model: &str,
     msgs: &[Msg],
     max_tokens: u32,
+    effort: Option<&str>,
 ) -> Result<(String, Usage), String> {
     let url = format!("{}/v1/messages", p.base_url.trim_end_matches('/'));
-    let system: Vec<&str> = msgs
-        .iter()
-        .filter(|m| m.role == "system")
-        .map(|m| m.content.as_str())
-        .collect();
-    let m: Vec<Value> = msgs
-        .iter()
-        .filter(|m| m.role != "system")
-        .map(|m| json!({"role": m.role, "content": m.content}))
-        .collect();
-    let body = json!({"model": model, "max_tokens": max_tokens, "system": system.join("\n"), "messages": m});
+    let mut body = anthropic_body(model, msgs, max_tokens);
+    if let Some(e) = effort {
+        // Thinking itself is left to the model (adaptive); effort only sets how much it spends.
+        body["output_config"] = json!({ "effort": e });
+    }
     let v: Value = a
         .post(&url)
         .set("x-api-key", &p.api_key)
@@ -120,6 +118,22 @@ fn anthropic(
         output: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
     };
     Ok((parse_anthropic_reply(&v)?, usage))
+}
+
+/// The request body shared by plain and web-search calls: system messages are joined into the
+/// top-level `system` field, the rest stay in `messages`.
+fn anthropic_body(model: &str, msgs: &[Msg], max_tokens: u32) -> Value {
+    let system: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_str())
+        .collect();
+    let m: Vec<Value> = msgs
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| json!({"role": m.role, "content": m.content}))
+        .collect();
+    json!({"model": model, "max_tokens": max_tokens, "system": system.join("\n"), "messages": m})
 }
 
 const TRUNCATED_NOTE: &str = "\n\n[…câu trả lời bị cắt vì chạm giới hạn độ dài]";
@@ -170,7 +184,9 @@ fn parse_anthropic_reply(v: &Value) -> Result<String, String> {
     let content = joined.trim();
     let cut = v["stop_reason"].as_str() == Some("max_tokens");
     if content.is_empty() {
-        return Err(if cut {
+        return Err(if v["stop_reason"].as_str() == Some("refusal") {
+            "model từ chối trả lời (stop_reason=refusal)".to_string()
+        } else if cut {
             format!("{OUT_OF_TOKENS} (stop_reason=max_tokens)")
         } else {
             format!("phản hồi Anthropic không hợp lệ: {}", snippet(v))
@@ -200,9 +216,98 @@ pub struct SearchReply {
     pub model: String,
 }
 
+/// Answer with the provider's own server-side web search: DeepSeek's `deepseek_web_search`
+/// ("openai" kind) or Anthropic's `web_search` tool ("anthropic" kind).
+pub fn chat_with_search(
+    p: &Provider,
+    model: &str,
+    msgs: &[Msg],
+    max_tokens: u32,
+) -> Result<SearchReply, String> {
+    match p.kind.as_str() {
+        "anthropic" => anthropic_search(p, model, msgs, max_tokens),
+        _ => deepseek_search(p, model, msgs, max_tokens),
+    }
+}
+
+/// Most searches Claude may run for one question; each adds roughly 15k input tokens.
+const CLAUDE_MAX_SEARCHES: u32 = 2;
+
+fn anthropic_search(
+    p: &Provider,
+    model: &str,
+    msgs: &[Msg],
+    max_tokens: u32,
+) -> Result<SearchReply, String> {
+    let url = format!("{}/v1/messages", p.base_url.trim_end_matches('/'));
+    let mut body = anthropic_body(model, msgs, max_tokens);
+    body["tools"] = json!([{
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "max_uses": CLAUDE_MAX_SEARCHES,
+    }]);
+    let v: Value = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .post(&url)
+        .set("x-api-key", &p.api_key)
+        .set("anthropic-version", "2023-06-01")
+        .send_json(body)
+        .map_err(http_err)?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let text = parse_anthropic_reply(&v)?;
+    let (sources, searches) = parse_anthropic_search_meta(&v);
+    Ok(SearchReply {
+        text,
+        sources,
+        searches,
+        usage: Usage {
+            input: v["usage"]["input_tokens"].as_u64().unwrap_or(0),
+            output: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
+        },
+        model: model.to_string(),
+    })
+}
+
+/// Pages Claude cited (else the pages it found) and how many searches it ran.
+fn parse_anthropic_search_meta(v: &Value) -> (Vec<Source>, u32) {
+    let blocks = v["content"].as_array().cloned().unwrap_or_default();
+    let mut sources: Vec<Source> = vec![];
+    for b in &blocks {
+        for c in b["citations"].as_array().into_iter().flatten() {
+            push_source(
+                &mut sources,
+                c["url"].as_str().unwrap_or(""),
+                c["title"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    if sources.is_empty() {
+        for b in blocks
+            .iter()
+            .filter(|b| b["type"] == "web_search_tool_result")
+        {
+            // an error comes back as an object instead of a list
+            for r in b["content"].as_array().into_iter().flatten() {
+                push_source(
+                    &mut sources,
+                    r["url"].as_str().unwrap_or(""),
+                    r["title"].as_str().unwrap_or(""),
+                );
+            }
+        }
+    }
+    sources.truncate(MAX_SOURCES);
+    let searches = v["usage"]["server_tool_use"]["web_search_requests"]
+        .as_u64()
+        .unwrap_or(0) as u32;
+    (sources, searches)
+}
+
 /// Chat with DeepSeek's server-side web search (`deepseek_web_search`). Thinking is switched off:
 /// with it on, the model may run up to ~20 searches per question.
-pub fn chat_with_search(
+fn deepseek_search(
     p: &Provider,
     model: &str,
     msgs: &[Msg],
@@ -326,7 +431,8 @@ mod tests {
         // a technical question: models that think first return a thinking block before the text
         let q = "Tại sao DNS thường dùng UDP cổng 53 mà không phải TCP? Trả lời trong 2 câu.";
         let msgs = [Msg::new("user", q)];
-        let (text, usage) = chat_usage(&p, &model, &msgs, 4096).expect("claude call");
+        let (text, usage) =
+            chat_usage(&p, &model, &msgs, 4096, Some("medium")).expect("claude call");
         println!(
             "MODEL: {model}\nREPLY: {text}\nTOKENS: {} vào + {} ra",
             usage.input, usage.output
@@ -445,6 +551,39 @@ mod tests {
     }
 
     #[test]
+    fn claude_search_reads_citations_then_results_and_counts_searches() {
+        let cited = json!({"content":[
+            {"type":"server_tool_use","name":"web_search","input":{"query":"q"}},
+            {"type":"web_search_tool_result","content":[
+                {"type":"web_search_result","title":"R1","url":"https://r1.example"}]},
+            {"type":"text","text":"a "},
+            {"type":"text","text":"b","citations":[
+                {"type":"web_search_result_location","url":"https://c.example","title":"C"},
+                {"type":"web_search_result_location","url":"https://c.example","title":"C"}]}],
+            "usage":{"server_tool_use":{"web_search_requests":1}}});
+        let (s, n) = parse_anthropic_search_meta(&cited);
+        assert_eq!(n, 1);
+        assert_eq!(
+            s,
+            vec![Source {
+                title: "C".into(),
+                url: "https://c.example".into()
+            }]
+        );
+        // no citations: fall back to the pages found
+        let found = json!({"content":[
+            {"type":"web_search_tool_result","content":[
+                {"title":"R1","url":"https://r1.example"}]},
+            {"type":"text","text":"x"}],"usage":{}});
+        let (s, n) = parse_anthropic_search_meta(&found);
+        assert_eq!((s[0].url.as_str(), n), ("https://r1.example", 0));
+        // an error result is an object, not a list: no sources, no crash
+        let err = json!({"content":[
+            {"type":"web_search_tool_result","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}]});
+        assert!(parse_anthropic_search_meta(&err).0.is_empty());
+    }
+
+    #[test]
     fn anthropic_replies_follow_the_same_rules() {
         let ok = json!({"content":[{"text":" hi "}],"stop_reason":"end_turn"});
         assert_eq!(parse_anthropic_reply(&ok).unwrap(), "hi");
@@ -459,6 +598,10 @@ mod tests {
         // only thinking and no answer (budget spent thinking) is a clear error, not garbage
         let only =
             json!({"content":[{"type":"thinking","thinking":"hmm"}],"stop_reason":"max_tokens"});
+        let refused = json!({"content":[],"stop_reason":"refusal"});
+        assert!(parse_anthropic_reply(&refused)
+            .unwrap_err()
+            .contains("từ chối"));
         assert!(parse_anthropic_reply(&only)
             .unwrap_err()
             .contains("max_tokens"));

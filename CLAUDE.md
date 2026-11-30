@@ -24,7 +24,7 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
   - Provider tắt thì tier rơi về `social`. `fallback_tier` (mặc định `casual`) để thử lại khi provider lỗi.
 - `casual` gồm chào hỏi, cảm ơn, xã giao ngắn và câu hỏi về chính bot. `casual` không tạo chủ đề và không bị tóm tắt.
 - **Quy tắc code:** không gửi code trừ khi người dùng yêu cầu rõ (tiết kiệm token). Ba lớp: nhãn `code/nocode` của bộ phân loại, câu lệnh hệ thống `NO_CODE_RULE/CODE_RULE`, và `strip_code_blocks` làm lưới an toàn.
-- **Tìm kiếm internet:** dùng công cụ `deepseek_web_search` của DeepSeek (model `deepseek-flash`, tắt thinking). Mỗi câu tìm tốn khoảng 8–13k token. Luôn **hỏi người dùng trước** ("có/không"), trừ lệnh `/search`. Trần `web_search.monthly_limit` (mặc định 30/tháng/người), chỉ tính lượt thật sự chạy. Mọi prompt có "Hôm nay là ngày …", nếu không kết quả tìm bị cũ.
+- **Tìm kiếm internet:** `web_search.provider` là DeepSeek (công cụ `deepseek_web_search`, model `deepseek-flash`, tắt thinking) hoặc Claude (công cụ `web_search_20250305` của Anthropic, model ví dụ `claude-haiku-5-5`, tối đa 2 lượt mỗi câu; đã thử Haiku 5.5 chạy được). Mỗi câu tìm tốn khoảng 8–17k token; phí riêng của công cụ tìm kiếm Anthropic chưa được tính vào hạn mức $. Luôn **hỏi người dùng trước** ("có/không"), trừ lệnh `/search`. Trần `web_search.monthly_limit` (mặc định 30/tháng/người), chỉ tính lượt thật sự chạy. Mọi prompt có "Hôm nay là ngày …", nếu không kết quả tìm bị cũ.
 - **Mỗi câu trả lời kèm dòng cuối** (sau đường kẻ `=====`): model đã trả lời và số token vào/ra. Dòng này không lưu vào lịch sử. Không gồm token của lượt phân loại và tóm tắt.
 - `/usage` hiện quota tháng, số tìm kiếm, và neuron Cloudflare dùng hôm nay (đọc qua GraphQL `aiInferenceAdaptiveGroups`, hạn mức miễn phí 10.000 neuron/ngày, reset 0h UTC; token cần quyền Account Analytics: Read).
 
@@ -33,7 +33,7 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 - Token đếm trong `UserData` (`tokens_in/out`, reset cùng tháng), chỉ tính model trả lời; không tính phân loại/tóm tắt.
 - Trang admin (`src/admin.rs` + `admin.html`, `std::net`, không thêm crate): bind IP LAN, HTTP Basic với `admin.password`, khóa hiện `********` và được ghép lại khi lưu, `Config::parse` kiểm tra trước khi ghi, ghi atomic chmod 600, 5 bản `config.json.bak1..5` xoay vòng, POST đòi header `X-Requested-With`. Config chỉ đọc lúc khởi động nên có nút Khởi động lại (thoát sạch, procd respawn).
 - Xoá dữ liệu người dùng từ trang admin qua `wipe_user`: giữ bộ đếm tháng, lấy `user_lock` (mỗi người một khóa, `handle` cũng giữ) và đẩy KV sau khi xoá.
-- Cấu hình `admin.listen` trên Ubuntu phải là `127.0.0.1:…` (IP của router không bind được). `config.json.*` nằm trong `.gitignore` vì backup chứa khóa.
+- `admin.listen` là một chuỗi `IP:cổng` hoặc một danh sách (nhiều địa chỉ LAN của router; địa chỉ chưa bind được, ví dụ giao diện ZeroTier lên sau bot, được thử lại mỗi 15 giây). Trên Ubuntu phải là `127.0.0.1:…` (IP của router không bind được). `config.json.*` nằm trong `.gitignore` vì backup chứa khóa.
 
 ## Bộ nhớ (src/store.rs)
 - Tách theo **chủ đề**: tối đa 8 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~100 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 30 "facts" về người dùng. Cửa sổ ngữ cảnh 4/6/10 tin theo tier, thêm lượt trao đổi cuối làm lưới an toàn.
@@ -60,7 +60,7 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 cargo fmt
 cargo clippy --all-targets -- -D warnings
 cargo test                                   # ~122 test, vài test live bị ignore
-cargo test live_web_search -- --ignored --nocapture   # gọi DeepSeek search thật
+cargo test live_web_search -- --ignored --nocapture   # gọi search thật (CLAUDE_SEARCH_MODEL=claude-haiku-5-5 để thử Claude)
 cargo test live_labels -- --ignored --nocapture       # phân loại thật trên vài câu mẫu
 cargo test live_neurons -- --ignored --nocapture      # đọc neuron Cloudflare thật
 cargo build --release
