@@ -139,10 +139,10 @@ function setMode(m) {
 const fmt = n => Number(n).toLocaleString('vi-VN');
 let userRows = [];     // {el, get}
 
-function numField(label, value, placeholder) {
+function numField(label, value, placeholder, step) {
   const l = document.createElement('label'); l.className = 'row';
   const sp = document.createElement('span'); sp.textContent = label; l.appendChild(sp);
-  const i = document.createElement('input'); i.type = 'number'; i.min = 0; i.step = 1;
+  const i = document.createElement('input'); i.type = 'number'; i.min = 0; i.step = step || 1;
   i.value = value ?? ''; i.placeholder = placeholder; l.appendChild(i);
   return [l, () => i.value === '' ? null : Number(i.value)];
 }
@@ -171,13 +171,15 @@ function userCard(u, defs) {
   const [qL, quota] = numField('Câu/tháng', u.monthly_quota, (defs.monthly_quota ? 'mặc định ' + defs.monthly_quota : 'mặc định: không giới hạn'));
   const [sL, search] = numField('Tìm kiếm/tháng', u.search_limit, defs.search_limit == null ? 'tìm kiếm chưa bật' : (defs.search_limit ? 'mặc định ' + defs.search_limit : 'mặc định: không giới hạn'));
   const [tL, tokens] = numField('Token/tháng', u.monthly_tokens, 'trống hoặc 0 = không giới hạn');
+  const [bL, budget] = numField('USD/tháng', u.monthly_budget_usd, (defs.monthly_budget_usd ? 'mặc định $' + defs.monthly_budget_usd : 'mặc định: không giới hạn'), 'any');
   const [dL, deep] = boolField('Cho dùng /deep', u.allow_deep);
-  [nameL, idL, enL, qL, sL, tL, dL].forEach(x => fs.appendChild(x));
+  [nameL, idL, enL, qL, sL, tL, bL, dL].forEach(x => fs.appendChild(x));
   const st = u.stats || {};
   const info = document.createElement('div'); info.className = 'row';
   const tiers = Object.entries(st.tier_counts || {}).map(([k, n]) => k + ' ' + n).join(' · ');
   info.textContent = 'Tháng ' + (st.month || '?') + ': ' + fmt(st.used || 0) + ' câu, ' + fmt(st.search_used || 0) + ' lượt tìm, '
-    + fmt((st.tokens_in || 0) + (st.tokens_out || 0)) + ' token (' + fmt(st.tokens_in || 0) + ' vào + ' + fmt(st.tokens_out || 0) + ' ra)'
+    + fmt((st.tokens_in || 0) + (st.tokens_out || 0)) + ' token (' + fmt(st.tokens_in || 0) + ' vào + ' + fmt(st.tokens_out || 0) + ' ra), ước tính $' + (st.cost_usd || 0).toFixed(3)
+    + Object.entries(st.model_tokens || {}).map(([m, t]) => ' · ' + m + ' ' + fmt(t.input) + '/' + fmt(t.output)).join('')
     + (tiers ? ' · ' + tiers : '') + ' | đang nhớ: ' + (st.messages || 0) + ' tin, ' + (st.topics || 0) + ' chủ đề, ' + (st.facts || 0) + ' facts';
   fs.appendChild(info);
   const bar = document.createElement('div'); bar.className = 'bar';
@@ -195,7 +197,7 @@ function userCard(u, defs) {
   const refreshLegend = () => { lg.textContent = (name() || 'Người dùng') + ' · ' + (id() ?? '?'); };
   refreshLegend(); fs.addEventListener('input', refreshLegend);
   return {el: fs, get: () => ({chat_id: id(), name: name(), enabled: enabled(), monthly_quota: quota(),
-    search_limit: search(), monthly_tokens: tokens(), allow_deep: deep()})};
+    search_limit: search(), monthly_tokens: tokens(), monthly_budget_usd: budget(), allow_deep: deep()})};
 }
 
 async function loadUsers() {

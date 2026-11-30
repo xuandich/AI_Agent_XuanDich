@@ -86,6 +86,10 @@ pub struct UserCfg {
     /// Tokens (input + output of the answering model) per month; omit or 0 for no cap.
     #[serde(default)]
     pub monthly_tokens: Option<u64>,
+    /// Estimated dollars per month (from `pricing`); omit to use the global
+    /// `monthly_budget_usd`. 0 = no limit.
+    #[serde(default)]
+    pub monthly_budget_usd: Option<f64>,
     /// false: no `/deep`, and the classifier's "research" tier is downgraded to "technical".
     #[serde(default = "yes")]
     pub allow_deep: bool,
@@ -98,7 +102,24 @@ pub struct Policy {
     /// Personal search cap; None means the global `web_search.monthly_limit`.
     pub search_limit: Option<u32>,
     pub monthly_tokens: Option<u64>,
+    /// None = no dollar cap.
+    pub budget_usd: Option<f64>,
     pub allow_deep: bool,
+}
+
+/// Price of one model in USD per million tokens, used only to estimate each person's spend.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Price {
+    #[serde(default)]
+    pub input: f64,
+    #[serde(default)]
+    pub output: f64,
+}
+
+impl Price {
+    pub fn cost(&self, input: u64, output: u64) -> f64 {
+        (input as f64 * self.input + output as f64 * self.output) / 1_000_000.0
+    }
 }
 
 /// Optional web page for editing this config file from the LAN (see `admin.rs`).
@@ -133,6 +154,12 @@ pub struct Config {
     pub data_dir: String,
     #[serde(default = "default_quota")]
     pub monthly_quota: u32,
+    /// Default estimated dollars per person per month; 0 = no limit.
+    #[serde(default)]
+    pub monthly_budget_usd: f64,
+    /// USD per million tokens, by model name. Models not listed count as free (Cloudflare).
+    #[serde(default)]
+    pub pricing: HashMap<String, Price>,
     /// Minimum seconds between KV uploads for one user (free tier allows ~1000 writes/day).
     #[serde(default = "default_backup_secs")]
     pub backup_interval_secs: u64,
@@ -194,6 +221,18 @@ impl Config {
                 return Err(format!("users: chat_id {} bị trùng", u.chat_id));
             }
         }
+        let bad_price = cfg
+            .pricing
+            .values()
+            .any(|p| !(p.input >= 0.0 && p.output >= 0.0));
+        let bad_budget = cfg.monthly_budget_usd < 0.0
+            || cfg
+                .users
+                .iter()
+                .any(|u| u.monthly_budget_usd.is_some_and(|b| b < 0.0));
+        if bad_price || bad_budget {
+            return Err("pricing và monthly_budget_usd không được âm".to_string());
+        }
         if cfg.allowed_ids().is_empty() {
             return Err("không có người dùng nào được phép (users / allowed_chat_ids)".to_string());
         }
@@ -236,15 +275,22 @@ impl Config {
                 search_limit: u.search_limit,
                 // 0 = no cap, same as for quota and searches
                 monthly_tokens: u.monthly_tokens.filter(|&t| t != 0),
+                budget_usd: self.budget_of(u.monthly_budget_usd),
                 allow_deep: u.allow_deep,
             }),
             None => self.allowed_chat_ids.contains(&chat_id).then_some(Policy {
                 quota: self.monthly_quota,
                 search_limit: None,
                 monthly_tokens: None,
+                budget_usd: self.budget_of(None),
                 allow_deep: true,
             }),
         }
+    }
+
+    /// Personal dollar cap, else the global one; 0 or negative means no cap.
+    fn budget_of(&self, personal: Option<f64>) -> Option<f64> {
+        Some(personal.unwrap_or(self.monthly_budget_usd)).filter(|&b| b > 0.0)
     }
 
     /// Provider/model to retry with after `failed` errored for `tier`; None if there is no
@@ -424,5 +470,19 @@ mod tests {
     #[test]
     fn rejects_unknown_fallback_tier() {
         assert!(Config::parse(&sample(r#""fallback_tier":"nope","#)).is_err());
+    }
+
+    #[test]
+    fn dollar_budget_follows_the_same_zero_rules() {
+        let c = Config::parse(&sample(
+            r#""monthly_budget_usd":2.5,"pricing":{"m":{"input":3,"output":15}},"users":[
+            {"chat_id":1,"monthly_budget_usd":9},{"chat_id":2,"monthly_budget_usd":0},{"chat_id":3}],"#,
+        ))
+        .unwrap();
+        assert_eq!(c.policy(1).unwrap().budget_usd, Some(9.0));
+        assert_eq!(c.policy(2).unwrap().budget_usd, None); // 0 = unlimited
+        assert_eq!(c.policy(3).unwrap().budget_usd, Some(2.5)); // global default
+        assert!((c.pricing["m"].cost(1_000_000, 100_000) - 4.5).abs() < 1e-9);
+        assert!(Config::parse(&sample(r#""monthly_budget_usd":-1,"#)).is_err());
     }
 }

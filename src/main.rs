@@ -174,12 +174,20 @@ fn cap_of(n: u32) -> Option<u32> {
     (n != 0).then_some(n)
 }
 
+/// Dollar view for `usage_text`: the price table and this person's cap.
+#[derive(Clone, Copy)]
+struct Money<'a> {
+    pricing: &'a HashMap<String, config::Price>,
+    budget: Option<f64>,
+}
+
 /// `quota` 0 = unlimited. `search`: None = search is off, Some(None) = unlimited, Some(Some(n)) = cap.
 fn usage_text(
     data: &UserData,
     quota: u32,
     search: Option<Option<u32>>,
     token_cap: Option<u64>,
+    money: Money,
 ) -> String {
     let mut s = match cap_of(quota) {
         Some(q) => format!("Tháng {}: {}/{q} câu", data.month, data.used),
@@ -208,6 +216,17 @@ fn usage_text(
         s.push_str(&format!("\nToken: {}/{cap}", data.tokens_total()));
     } else if data.tokens_total() > 0 {
         s.push_str(&format!("\nToken đã dùng: {}", data.tokens_total()));
+    }
+    let cost = data.cost_usd(money.pricing);
+    match money.budget {
+        Some(b) => s.push_str(&format!("\nChi phí ước tính: ${cost:.3}/${b:.2}")),
+        None if cost > 0.0 => s.push_str(&format!("\nChi phí ước tính: ${cost:.3}")),
+        None => {}
+    }
+    if data.model_tokens.len() > 1 || (cost > 0.0 && !data.model_tokens.is_empty()) {
+        for (m, t) in &data.model_tokens {
+            s.push_str(&format!("\n  {m}: {} vào + {} ra", t.input, t.output));
+        }
     }
     s
 }
@@ -358,7 +377,16 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     match cmd.as_str() {
         "/start" | "/help" => return tg.send(chat_id, HELP),
         "/usage" => {
-            let mut t = usage_text(&data, policy.quota, search_cap, policy.monthly_tokens);
+            let mut t = usage_text(
+                &data,
+                policy.quota,
+                search_cap,
+                policy.monthly_tokens,
+                Money {
+                    pricing: &cfg.pricing,
+                    budget: policy.budget_usd,
+                },
+            );
             if let Some(kv) = &cfg.kv {
                 match cloudflare_line(kv) {
                     Ok(line) => t.push_str(&format!("\n{line}")),
@@ -419,6 +447,12 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         .is_some_and(|cap| data.tokens_total() >= cap)
     {
         return tg.send(chat_id, "Bạn đã hết hạn mức token tháng này.");
+    }
+    if policy
+        .budget_usd
+        .is_some_and(|b| data.cost_usd(&cfg.pricing) >= b)
+    {
+        return tg.send(chat_id, "Bạn đã hết hạn mức chi phí tháng này.");
     }
 
     // Keeps the "typing…" indicator alive for the whole (possibly long) model call.
@@ -647,7 +681,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
             data.push("user", text, tier, topic_id);
             data.push("assistant", &reply, tier, topic_id);
             data.record_reply(tier);
-            data.add_tokens(r.usage.input, r.usage.output);
+            data.add_tokens(&r.model, r.usage.input, r.usage.output);
             if r.searches > 0 {
                 // only a search that really ran counts against the monthly limit
                 data.search_used += 1;
@@ -757,7 +791,8 @@ fn user_stats(app: &App, chat_id: i64) -> serde_json::Value {
     d.roll_month(app.cfg.timezone_offset_hours);
     serde_json::json!({
         "month": d.month, "used": d.used, "search_used": d.search_used,
-        "tokens_in": d.tokens_in, "tokens_out": d.tokens_out, "tier_counts": d.tier_counts,
+        "tokens_in": d.tokens_in, "tokens_out": d.tokens_out, "model_tokens": d.model_tokens,
+        "cost_usd": d.cost_usd(&app.cfg.pricing), "tier_counts": d.tier_counts,
         "facts": d.facts.len(), "messages": d.messages.len(), "topics": d.topics.len(),
     })
 }
@@ -1234,17 +1269,81 @@ mod tests {
         assert_eq!(parse_command("/lạ lạ").0, "/lạ");
     }
 
+    fn no_money() -> Money<'static> {
+        Money {
+            pricing: Box::leak(Box::default()),
+            budget: None,
+        }
+    }
+
+    fn prices() -> HashMap<String, config::Price> {
+        HashMap::from([
+            (
+                "big".to_string(),
+                config::Price {
+                    input: 3.0,
+                    output: 15.0,
+                },
+            ),
+            (
+                "small".to_string(),
+                config::Price {
+                    input: 1.0,
+                    output: 5.0,
+                },
+            ),
+        ])
+    }
+
+    #[test]
+    fn cost_is_summed_per_model_and_unknown_models_are_free() {
+        let mut d = UserData::default();
+        d.add_tokens("big", 1_000_000, 100_000); // 3 + 1.5
+        d.add_tokens("small", 500_000, 0); // 0.5
+        d.add_tokens("@cf/free", 9_000_000, 9_000_000); // not priced
+        let c = d.cost_usd(&prices());
+        assert!((c - 5.0).abs() < 1e-9, "{c}");
+        assert_eq!(d.tokens_total(), 19_600_000);
+        d.roll_month(0);
+        assert!(d.model_tokens.is_empty() && d.cost_usd(&prices()) == 0.0);
+    }
+
+    #[test]
+    fn usage_shows_dollars_and_per_model_tokens() {
+        let mut d = UserData {
+            month: "2026-12".into(),
+            ..Default::default()
+        };
+        d.add_tokens("big", 1_000_000, 100_000);
+        let p = prices();
+        let t = usage_text(
+            &d,
+            500,
+            None,
+            None,
+            Money {
+                pricing: &p,
+                budget: Some(10.0),
+            },
+        );
+        assert!(t.contains("Chi phí ước tính: $4.500/$10.00"), "{t}");
+        assert!(t.contains("big: 1000000 vào + 100000 ra"), "{t}");
+    }
+
     #[test]
     fn usage_lists_per_tier_counts() {
         let mut d = UserData {
             month: "2026-12".into(),
             ..Default::default()
         };
-        assert_eq!(usage_text(&d, 500, None, None), "Tháng 2026-12: 0/500 câu");
+        assert_eq!(
+            usage_text(&d, 500, None, None, no_money()),
+            "Tháng 2026-12: 0/500 câu"
+        );
         d.record_reply("social");
         d.record_reply("casual");
         d.record_reply("social");
-        let t = usage_text(&d, 500, None, None);
+        let t = usage_text(&d, 500, None, None, no_money());
         assert!(t.starts_with("Tháng 2026-12: 3/500 câu"));
         assert!(t.contains("casual 1 · social 2"));
     }
@@ -1256,8 +1355,9 @@ mod tests {
             ..Default::default()
         };
         d.search_used = 3;
-        assert!(usage_text(&d, 500, Some(Some(30)), None).ends_with("Tìm kiếm internet: 3/30 lượt"));
-        assert!(!usage_text(&d, 500, None, None).contains("Tìm kiếm"));
+        assert!(usage_text(&d, 500, Some(Some(30)), None, no_money())
+            .ends_with("Tìm kiếm internet: 3/30 lượt"));
+        assert!(!usage_text(&d, 500, None, None, no_money()).contains("Tìm kiếm"));
     }
 
     #[test]
@@ -1270,7 +1370,7 @@ mod tests {
         d.search_used = 4;
         assert_eq!(cap_of(0), None);
         assert_eq!(cap_of(5), Some(5));
-        let t = usage_text(&d, 0, Some(None), None);
+        let t = usage_text(&d, 0, Some(None), None, no_money());
         assert!(
             t.starts_with("Tháng 2026-12: 7 câu (không giới hạn)"),
             "{t}"

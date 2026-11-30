@@ -345,7 +345,8 @@ fn users_json(ctx: &Ctx) -> Result<String, String> {
             serde_json::json!({
                 "chat_id": u.chat_id, "name": u.name, "enabled": u.enabled,
                 "monthly_quota": u.monthly_quota, "search_limit": u.search_limit,
-                "monthly_tokens": u.monthly_tokens, "allow_deep": u.allow_deep,
+                "monthly_tokens": u.monthly_tokens, "monthly_budget_usd": u.monthly_budget_usd,
+                "allow_deep": u.allow_deep,
             })
         })
         .collect();
@@ -354,7 +355,8 @@ fn users_json(ctx: &Ctx) -> Result<String, String> {
         if !cfg.users.iter().any(|u| u.chat_id == *id) {
             rows.push(serde_json::json!({
                 "chat_id": id, "name": "", "enabled": true, "monthly_quota": null,
-                "search_limit": null, "monthly_tokens": null, "allow_deep": true,
+                "search_limit": null, "monthly_tokens": null, "monthly_budget_usd": null,
+                "allow_deep": true,
             }));
         }
     }
@@ -365,6 +367,7 @@ fn users_json(ctx: &Ctx) -> Result<String, String> {
     let v = serde_json::json!({
         "defaults": {
             "monthly_quota": cfg.monthly_quota,
+            "monthly_budget_usd": cfg.monthly_budget_usd,
             "search_limit": cfg.web_search.as_ref().map(|w| w.monthly_limit),
         },
         "users": rows,

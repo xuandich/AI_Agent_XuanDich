@@ -1,6 +1,7 @@
+use crate::config::Price;
 use crate::llm::Msg;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -142,6 +143,13 @@ pub struct CompactionJob {
     pub entries: Vec<Entry>,
 }
 
+/// Tokens one model has billed to one person this month.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+pub struct ModelTokens {
+    pub input: u64,
+    pub output: u64,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct UserData {
     /// Legacy single summary from before topics; moved into a topic by `migrate_legacy`.
@@ -171,6 +179,9 @@ pub struct UserData {
     pub tokens_in: u64,
     #[serde(default)]
     pub tokens_out: u64,
+    /// The same tokens split by the model that answered, for the dollar budget.
+    #[serde(default)]
+    pub model_tokens: BTreeMap<String, ModelTokens>,
     /// A question that is waiting for the user's yes/no to an internet search.
     #[serde(default)]
     pub pending_search: Option<PendingSearch>,
@@ -368,9 +379,21 @@ impl UserData {
         *self.tier_counts.entry(tier.to_string()).or_insert(0) += 1;
     }
 
-    pub fn add_tokens(&mut self, input: u64, output: u64) {
+    pub fn add_tokens(&mut self, model: &str, input: u64, output: u64) {
         self.tokens_in += input;
         self.tokens_out += output;
+        let m = self.model_tokens.entry(model.to_string()).or_default();
+        m.input += input;
+        m.output += output;
+    }
+
+    /// Estimated dollars this month: each model's tokens times its price in `pricing`
+    /// (USD per million tokens). A model missing from the table counts as free.
+    pub fn cost_usd(&self, pricing: &HashMap<String, Price>) -> f64 {
+        self.model_tokens
+            .iter()
+            .filter_map(|(m, t)| pricing.get(m).map(|p| p.cost(t.input, t.output)))
+            .sum()
     }
 
     pub fn tokens_total(&self) -> u64 {
@@ -456,6 +479,7 @@ impl UserData {
             self.search_used = 0;
             self.tokens_in = 0;
             self.tokens_out = 0;
+            self.model_tokens.clear();
             self.tier_counts.clear();
         }
     }

@@ -5,6 +5,14 @@
   ],
   "data_dir": "./data",
   "monthly_quota": 500,
+  "monthly_budget_usd": 0,
+  "pricing": {
+    "deepseek-chat": { "input": 0, "output": 0 },
+    "deepseek-reasoner": { "input": 0, "output": 0 },
+    "deepseek-flash": { "input": 0, "output": 0 },
+    "claude-haiku-5-5": { "input": 0, "output": 0 },
+    "claude-sonnet-5-5": { "input": 0, "output": 0 }
+  },
   "backup_interval_secs": 60,
   "fallback_tier": "casual",
   "timezone_offset_hours": 7,
