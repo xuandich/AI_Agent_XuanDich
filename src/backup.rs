@@ -3,7 +3,38 @@
 //! flushed immediately, so a reboot loses at most roughly one interval of data.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Rule: never upload a user to KV before KV has been read for them. A user is "synced" once
+/// their local data is known to be the right base: the local file already existed at startup, or
+/// KV was read (a copy restored, or confirmed to hold nothing). Until then an upload of empty or
+/// fresh local data would overwrite the good copy in the cloud.
+#[derive(Default)]
+pub struct SyncGate {
+    synced: Mutex<HashSet<i64>>,
+}
+
+impl SyncGate {
+    pub fn mark(&self, chat_id: i64) {
+        self.synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(chat_id);
+    }
+
+    pub fn is_synced(&self, chat_id: i64) -> bool {
+        self.synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&chat_id)
+    }
+
+    /// Of `ids`, only those that may be uploaded.
+    pub fn allowed(&self, ids: Vec<i64>) -> Vec<i64> {
+        ids.into_iter().filter(|&id| self.is_synced(id)).collect()
+    }
+}
 
 pub struct Debouncer {
     interval: Duration,
@@ -67,6 +98,16 @@ mod tests {
         assert_eq!(d.due(t0 + Duration::from_secs(60)), vec![1]);
         // nothing dirty -> nothing due
         assert!(d.due(t0 + Duration::from_secs(200)).is_empty());
+    }
+
+    #[test]
+    fn unsynced_users_are_never_uploaded() {
+        let g = SyncGate::default();
+        g.mark(2);
+        assert_eq!(g.allowed(vec![1, 2, 3]), vec![2]);
+        assert!(!g.is_synced(1));
+        g.mark(1);
+        assert_eq!(g.allowed(vec![1, 2, 3]), vec![1, 2]);
     }
 
     #[test]

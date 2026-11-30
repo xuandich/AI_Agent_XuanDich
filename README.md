@@ -49,7 +49,7 @@ Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một 
 - Dữ liệu từ phiên bản trước (một tóm tắt chung) được tự động chuyển thành một chủ đề tên "Hội thoại trước đây".
 - Khi một lượt gọi LLM lỗi, câu hỏi vẫn được lưu để "thử lại đi" có ngữ cảnh.
 - Mọi thay đổi được đẩy lên **Cloudflare KV** theo kiểu debounce: tối đa một lần mỗi `backup_interval_secs` (mặc định 60 giây) cho mỗi user. Khi nhận SIGTERM, bot đẩy nốt phần chưa gửi trước khi thoát.
-- Khi khởi động, user nào chưa có file local sẽ được khôi phục từ KV. Nếu mạng chưa sẵn sàng (router vừa boot), bot thử lại tối đa khoảng 5 phút trước khi nhận tin.
+- Khi khởi động, user nào chưa có file local sẽ được khôi phục từ KV. Nếu mạng chưa sẵn sàng (router vừa boot), bot thử lại khoảng một phút. Người nào vẫn chưa đọc được KV thì bot chưa trả lời họ (báo "bộ nhớ đang đồng bộ") và không ghi gì lên KV cho tới khi đọc được, để không ghi đè bản sao lưu bằng dữ liệu rỗng.
 
 ### Lệnh
 

@@ -39,7 +39,7 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 - Tách theo **chủ đề**: tối đa 8 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~100 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 30 "facts" về người dùng. Cửa sổ ngữ cảnh 4/6/10 tin theo tier, thêm lượt trao đổi cuối làm lưới an toàn.
 - Chống chủ đề trùng: bộ phân loại thấy danh sách chủ đề hiện có; `titles_similar` (≥2 từ khoá chung và ≥60%) gộp tiêu đề na ná.
 - Nén bộ nhớ khi có 20 tin: giữ 10 tin gần nhất, mỗi chủ đề một lượt gọi LLM. Chủ đề lỗi giữ nguyên tin và lùi lại bằng `compact_retry_at`. Lệnh lỗi được đánh dấu `failed`, không bao giờ đem đi tóm tắt.
-- Sao lưu: file JSON cục bộ + Cloudflare KV key `user_<chat_id>`, gom lại (`backup_interval_secs`=60), đẩy ngay khi nhận SIGTERM (`term_timeout 15` trong procd). Khởi động thì khôi phục từ KV (tối đa 30 lần × 10 giây).
+- Sao lưu: file JSON cục bộ + Cloudflare KV key `user_<chat_id>`, gom lại (`backup_interval_secs`=60), đẩy ngay khi nhận SIGTERM (`term_timeout 15` trong procd). **Quy tắc đồng bộ:** chưa đọc được KV thì không bao giờ ghi lên KV (`SyncGate` trong `backup.rs`). Khởi động: người có file local được coi là đã đồng bộ; người chưa có file thì khôi phục từ KV (thử 6 lần × 10 giây). Người nào vẫn chưa đọc được KV thì bị chặn: không đẩy KV (kể cả khi tắt), không xử lý tin (trả "bộ nhớ đang đồng bộ"), không cho xoá từ trang admin, và được thử lại ở tin nhắn kế tiếp. `/help` vẫn trả lời. Lý do: sau reboot router mạng lên chậm, bot từng chạy với dữ liệu rỗng rồi ghi đè bản sao lưu tốt trên KV.
 
 ## Cấu trúc thư mục
 - `src/main.rs` — vòng lặp chính, xử lý lệnh, `respond`, nén bộ nhớ, tắt an toàn

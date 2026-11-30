@@ -10,7 +10,7 @@ mod router;
 mod store;
 mod telegram;
 
-use backup::Debouncer;
+use backup::{Debouncer, SyncGate};
 use config::Config;
 use llm::Msg;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,8 @@ struct App {
     store: Store,
     tg: Telegram,
     deb: Mutex<Debouncer>,
+    /// Who has been synced with KV; nobody is uploaded before that (see `SyncGate`).
+    gate: SyncGate,
     /// One lock per user: held while a message is handled and while the admin page changes
     /// that user's data, so the two never overwrite each other.
     locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
@@ -50,6 +52,35 @@ impl App {
             .entry(chat_id)
             .or_default()
             .clone()
+    }
+
+    /// True once this user's data is in sync with KV (always true without KV). If not yet, try
+    /// reading KV once now: a copy is restored, "nothing there" counts as synced, an error means
+    /// not yet (the caller must not handle the message, or fresh data would later overwrite KV).
+    fn ensure_synced(&self, chat_id: i64) -> bool {
+        let Some(kv) = &self.cfg.kv else { return true };
+        if self.gate.is_synced(chat_id) {
+            return true;
+        }
+        match sync_step(kv::get(kv, chat_id), self.store.exists(chat_id)) {
+            SyncStep::Restore(raw) => {
+                if let Err(e) = self.store.restore_raw(chat_id, &raw) {
+                    eprintln!("khôi phục {chat_id} lỗi (dữ liệu KV hỏng?): {e}");
+                    return false;
+                }
+                eprintln!("đã khôi phục history của {chat_id} từ KV");
+                self.gate.mark(chat_id);
+                true
+            }
+            SyncStep::Synced => {
+                self.gate.mark(chat_id);
+                true
+            }
+            SyncStep::Blocked(e) => {
+                eprintln!("chưa đồng bộ được {chat_id} với KV: {e}");
+                false
+            }
+        }
     }
 
     fn mark_dirty(&self, chat_id: i64) {
@@ -78,13 +109,14 @@ fn main() {
             cfg.backup_interval_secs,
         ))),
         cfg,
+        gate: SyncGate::default(),
         locks: Mutex::new(HashMap::new()),
     });
     eprintln!(
         "ai-bot khởi động, {} user trong whitelist",
         app.cfg.allowed_ids().len()
     );
-    restore_from_kv(&app.cfg, &app.store);
+    restore_from_kv(&app.cfg, &app.store, &app.gate);
     install_shutdown_handler(app.clone());
     start_admin(&app, &path);
 
@@ -386,6 +418,14 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     };
     let lock = app.user_lock(chat_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Rule: sync with KV before touching anything (help needs no data, so it always answers).
+    if !matches!(parse_command(text).0.as_str(), "/start" | "/help") && !app.ensure_synced(chat_id)
+    {
+        return tg.send(
+            chat_id,
+            "Bộ nhớ của bạn đang được đồng bộ, chưa dùng được ngay. Bạn thử lại sau ít phút nhé.",
+        );
+    }
     let mut data = store.load(chat_id);
     data.roll_month(cfg.timezone_offset_hours);
 
@@ -758,7 +798,7 @@ fn flush_backups(app: &App, failed: &mpsc::Sender<i64>) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .due(Instant::now());
-    for id in due {
+    for id in app.gate.allowed(due) {
         match serde_json::to_string(&app.store.load(id)) {
             Ok(json) => kv::backup_async(kv, id, json, failed.clone()),
             Err(e) => eprintln!("serialize history {id} lỗi: {e}"),
@@ -894,6 +934,10 @@ fn user_stats(app: &App, chat_id: i64) -> serde_json::Value {
 fn wipe_user(app: &App, chat_id: i64, kind: &str) -> Result<(), String> {
     let lock = app.user_lock(chat_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Wiping an unsynced user would create an empty local file that later beats the KV copy.
+    if !app.ensure_synced(chat_id) {
+        return Err("chưa đồng bộ được với KV nên chưa xoá (thử lại sau ít phút)".to_string());
+    }
     let mut d = app.store.load(chat_id);
     if kind == "conversation" || kind == "all" {
         d.reset_conversation();
@@ -909,7 +953,9 @@ fn wipe_user(app: &App, chat_id: i64, kind: &str) -> Result<(), String> {
 fn shutdown_flush(app: &App) {
     let Some(kv) = &app.cfg.kv else { return };
     let ids = app.deb.lock().unwrap_or_else(|e| e.into_inner()).take_all();
-    let handles: Vec<_> = ids
+    let handles: Vec<_> = app
+        .gate
+        .allowed(ids)
         .into_iter()
         .filter_map(|id| {
             let json = serde_json::to_string(&app.store.load(id)).ok()?;
@@ -926,39 +972,75 @@ fn shutdown_flush(app: &App) {
     }
 }
 
-/// At startup, fetch history from KV for any whitelisted user whose local file is missing.
-/// Right after a router boot the network may not be up yet; starting with empty history
-/// would later overwrite the good KV backup, so retry for a few minutes first.
-fn restore_from_kv(cfg: &Config, store: &Store) {
+/// What to do with the result of reading a user's KV copy.
+#[derive(Debug, PartialEq)]
+enum SyncStep {
+    /// Local data is missing: write this KV copy as the local data.
+    Restore(String),
+    /// Local data is the right base (it exists already, or KV holds nothing).
+    Synced,
+    /// KV could not be read: do not upload and do not handle messages yet.
+    Blocked(String),
+}
+
+fn sync_step(kv_result: Result<Option<String>, String>, local_exists: bool) -> SyncStep {
+    match kv_result {
+        // a local file wins: it is what the bot was running with (e.g. a plain service restart)
+        Ok(Some(_)) if local_exists => SyncStep::Synced,
+        Ok(Some(raw)) => SyncStep::Restore(raw),
+        Ok(None) => SyncStep::Synced, // nothing backed up yet: genuinely a new user
+        Err(e) => SyncStep::Blocked(e),
+    }
+}
+
+/// Startup attempts before giving up for now. A user still unsynced after this is synced later,
+/// on their first message (`App::ensure_synced`), and is never uploaded before that.
+const START_SYNC_ATTEMPTS: u32 = 6;
+
+/// At startup, sync every whitelisted user with KV. A user with a local file is already the
+/// right base. Right after a router boot the network may not be up yet, so retry for a minute;
+/// users still unsynced stay blocked (no uploads, no handling) until KV can be read.
+fn restore_from_kv(cfg: &Config, store: &Store, gate: &SyncGate) {
     let Some(kv) = &cfg.kv else { return };
-    let mut pending: Vec<i64> = cfg
-        .allowed_ids()
-        .iter()
-        .copied()
-        .filter(|&id| !store.exists(id))
-        .collect();
-    for attempt in 1..=30 {
-        pending.retain(|&id| match kv::get(kv, id) {
-            Ok(Some(raw)) => {
+    let mut pending: Vec<i64> = vec![];
+    for id in cfg.allowed_ids() {
+        if store.exists(id) {
+            gate.mark(id);
+        } else {
+            pending.push(id);
+        }
+    }
+    for attempt in 1..=START_SYNC_ATTEMPTS {
+        pending.retain(|&id| match sync_step(kv::get(kv, id), false) {
+            SyncStep::Restore(raw) => {
                 match store.restore_raw(id, &raw) {
-                    Ok(()) => eprintln!("đã khôi phục history của {id} từ KV"),
+                    Ok(()) => {
+                        eprintln!("đã khôi phục history của {id} từ KV");
+                        gate.mark(id);
+                    }
                     Err(e) => eprintln!("khôi phục {id} lỗi (dữ liệu KV hỏng?): {e}"),
                 }
                 false
             }
-            Ok(None) => false, // nothing backed up yet: genuinely a new user
-            Err(e) => {
-                eprintln!("đọc KV cho {id} lỗi (lần {attempt}/30): {e}");
+            SyncStep::Synced => {
+                gate.mark(id);
+                false
+            }
+            SyncStep::Blocked(e) => {
+                eprintln!("đọc KV cho {id} lỗi (lần {attempt}/{START_SYNC_ATTEMPTS}): {e}");
                 true // network/API problem: try again
             }
         });
         if pending.is_empty() {
             return;
         }
-        std::thread::sleep(Duration::from_secs(10));
+        if attempt < START_SYNC_ATTEMPTS {
+            std::thread::sleep(Duration::from_secs(10));
+        }
     }
     eprintln!(
-        "CẢNH BÁO: không khôi phục được history của {pending:?} từ KV, tiếp tục với dữ liệu trống"
+        "CẢNH BÁO: chưa đọc được KV cho {pending:?}; sẽ không ghi KV và chưa xử lý tin của họ \
+         cho tới khi đọc được (thử lại ở tin nhắn tiếp theo)"
     );
 }
 
@@ -1398,6 +1480,21 @@ mod tests {
         assert_eq!(d.tokens_total(), 19_600_000);
         d.roll_month(0);
         assert!(d.model_tokens.is_empty() && d.cost_usd(&prices()) == 0.0);
+    }
+
+    #[test]
+    fn sync_step_never_lets_unread_kv_pass_and_prefers_local_data() {
+        let raw = || Ok(Some("{}".to_string()));
+        assert_eq!(sync_step(raw(), false), SyncStep::Restore("{}".into()));
+        assert_eq!(sync_step(raw(), true), SyncStep::Synced);
+        assert_eq!(sync_step(Ok(None), false), SyncStep::Synced);
+        assert_eq!(sync_step(Ok(None), true), SyncStep::Synced);
+        for local in [false, true] {
+            assert_eq!(
+                sync_step(Err("mạng".into()), local),
+                SyncStep::Blocked("mạng".into())
+            );
+        }
     }
 
     #[test]
