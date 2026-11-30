@@ -42,7 +42,18 @@ pub fn chat_usage(
         .build();
     match p.kind.as_str() {
         "openai" => openai(&agent, p, model, msgs, max_tokens),
-        "anthropic" => anthropic(&agent, p, model, msgs, max_tokens, effort),
+        "anthropic" => match anthropic(&agent, p, model, msgs, max_tokens, effort) {
+            // Thinking can eat the whole budget before any text comes out: try once more with
+            // twice the room instead of telling the user the model is unavailable.
+            Err(e) if is_out_of_tokens(&e) => match retry_budget(max_tokens) {
+                Some(more) => {
+                    eprintln!("{model}: hết {max_tokens} token mà chưa ra chữ, thử lại với {more}");
+                    anthropic(&agent, p, model, msgs, more, effort)
+                }
+                None => Err(e),
+            },
+            other => other,
+        },
         k => Err(format!("provider kind không hỗ trợ: {k}")),
     }
 }
@@ -134,6 +145,20 @@ fn anthropic_body(model: &str, msgs: &[Msg], max_tokens: u32) -> Value {
         .map(|m| json!({"role": m.role, "content": m.content}))
         .collect();
     json!({"model": model, "max_tokens": max_tokens, "system": system.join("\n"), "messages": m})
+}
+
+/// Most output tokens a retry may ask for.
+const RETRY_MAX_TOKENS: u32 = 16_000;
+
+/// The reply was empty because the model spent its whole budget (on thinking).
+fn is_out_of_tokens(err: &str) -> bool {
+    err.starts_with(OUT_OF_TOKENS)
+}
+
+/// Budget for the single retry: double, capped; None if there is nothing left to add.
+fn retry_budget(max_tokens: u32) -> Option<u32> {
+    let more = max_tokens.saturating_mul(2).min(RETRY_MAX_TOKENS);
+    (more > max_tokens).then_some(more)
 }
 
 const TRUNCATED_NOTE: &str = "\n\n[…câu trả lời bị cắt vì chạm giới hạn độ dài]";
@@ -418,6 +443,40 @@ fn parse_search_meta(v: &Value) -> (Vec<Source>, u32) {
 mod tests {
     #[test]
     #[ignore = "calls the real Anthropic API with the claude key in config.json"]
+    fn live_claude_retries_when_thinking_eats_the_budget() {
+        let cfg = crate::config::Config::load("config.json").expect("config.json");
+        let p = cfg
+            .providers
+            .get("claude")
+            .expect("provider claude")
+            .clone();
+        // medium effort with a budget too small to finish thinking: the first try comes back
+        // with no text, the retry (double the budget) must produce an answer
+        let budget: u32 = std::env::var("RETRY_TEST_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600);
+        // a long, demanding question: the model thinks first (a short one is answered directly)
+        let q = "Giải thích chi tiết sự khác nhau giữa TCP và UDP, khi nào nên dùng cái nào, \
+                 kèm ví dụ thực tế và lưu ý khi triển khai trên router OpenWrt.";
+        let (text, usage) = chat_usage(
+            &p,
+            "claude-haiku-5-5",
+            &[Msg::new("user", q)],
+            budget,
+            Some("medium"),
+        )
+        .expect("answer after retry");
+        println!(
+            "TEXT {} ký tự | TOKENS {} ra",
+            text.chars().count(),
+            usage.output
+        );
+        assert!(!text.trim().is_empty());
+    }
+
+    #[test]
+    #[ignore = "calls the real Anthropic API with the claude key in config.json"]
     fn live_claude_answers_through_the_anthropic_path() {
         let cfg = crate::config::Config::load("config.json").expect("config.json");
         let mut p = cfg
@@ -581,6 +640,24 @@ mod tests {
         let err = json!({"content":[
             {"type":"web_search_tool_result","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}]});
         assert!(parse_anthropic_search_meta(&err).0.is_empty());
+    }
+
+    #[test]
+    fn running_out_of_tokens_before_any_text_is_retried_once_with_more_room() {
+        let only_thinking =
+            json!({"content":[{"type":"thinking","thinking":"hmm"}],"stop_reason":"max_tokens"});
+        let err = parse_anthropic_reply(&only_thinking).unwrap_err();
+        assert!(is_out_of_tokens(&err));
+        // other failures are not retried
+        let refused = json!({"content":[],"stop_reason":"refusal"});
+        assert!(!is_out_of_tokens(
+            &parse_anthropic_reply(&refused).unwrap_err()
+        ));
+        assert!(!is_out_of_tokens("HTTP 400: bad request"));
+        assert_eq!(retry_budget(2048), Some(4096));
+        assert_eq!(retry_budget(10_000), Some(16_000));
+        assert_eq!(retry_budget(16_000), None);
+        assert_eq!(retry_budget(u32::MAX), None);
     }
 
     #[test]
