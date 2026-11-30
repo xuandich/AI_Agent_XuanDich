@@ -154,10 +154,20 @@ fn parse_openai_reply(v: &Value) -> Result<String, String> {
 }
 
 fn parse_anthropic_reply(v: &Value) -> Result<String, String> {
-    let content = v["content"][0]["text"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or("");
+    // Newer models may put a "thinking" block (or tool blocks) before the answer: keep only the
+    // text blocks, in order.
+    let joined: String = v["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b["type"].as_str().is_none_or(|t| t == "text"))
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    let content = joined.trim();
     let cut = v["stop_reason"].as_str() == Some("max_tokens");
     if content.is_empty() {
         return Err(if cut {
@@ -301,6 +311,29 @@ fn parse_search_meta(v: &Value) -> (Vec<Source>, u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "calls the real Anthropic API with the claude key in config.json"]
+    fn live_claude_answers_through_the_anthropic_path() {
+        let cfg = crate::config::Config::load("config.json").expect("config.json");
+        let mut p = cfg
+            .providers
+            .get("claude")
+            .expect("provider claude")
+            .clone();
+        p.enabled = true; // only this test; the bot itself still obeys the config
+        let model =
+            std::env::var("CLAUDE_TEST_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into());
+        // a technical question: models that think first return a thinking block before the text
+        let q = "Tại sao DNS thường dùng UDP cổng 53 mà không phải TCP? Trả lời trong 2 câu.";
+        let msgs = [Msg::new("user", q)];
+        let (text, usage) = chat_usage(&p, &model, &msgs, 4096).expect("claude call");
+        println!(
+            "MODEL: {model}\nREPLY: {text}\nTOKENS: {} vào + {} ra",
+            usage.input, usage.output
+        );
+        assert!(!text.trim().is_empty());
+    }
+
     use super::*;
 
     fn search_reply_json() -> Value {
@@ -418,5 +451,16 @@ mod tests {
         let cut = json!({"content":[{"text":"abc"}],"stop_reason":"max_tokens"});
         assert!(parse_anthropic_reply(&cut).unwrap().contains("bị cắt"));
         assert!(parse_anthropic_reply(&json!({"content":[]})).is_err());
+        // a thinking block before the answer must be skipped
+        let thinking = json!({"content":[
+            {"type":"thinking","thinking":"hmm","signature":"x"},
+            {"type":"text","text":"xin "},{"type":"text","text":"chào"}],"stop_reason":"end_turn"});
+        assert_eq!(parse_anthropic_reply(&thinking).unwrap(), "xin chào");
+        // only thinking and no answer (budget spent thinking) is a clear error, not garbage
+        let only =
+            json!({"content":[{"type":"thinking","thinking":"hmm"}],"stop_reason":"max_tokens"});
+        assert!(parse_anthropic_reply(&only)
+            .unwrap_err()
+            .contains("max_tokens"));
     }
 }
