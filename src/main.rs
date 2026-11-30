@@ -54,6 +54,37 @@ fn tone_prompt(style: &str, tier: &str) -> String {
     t
 }
 
+fn style_name(style: &str) -> &'static str {
+    match style {
+        "tinh_cam" => "tình cảm",
+        "hai_huoc" => "hài hước",
+        _ => "đời thường",
+    }
+}
+
+fn style_sample(style: &str) -> &'static str {
+    match style {
+        "tinh_cam" => "Ví dụ: hỏi \"mệt quá\" → \"Nghe là biết bạn vất vả rồi. Có gì cứ kể tôi nghe nhé.\"",
+        "hai_huoc" => "Ví dụ: hỏi \"chào\" → \"Chào bạn! Tôi đang trực ca trong cái router đây, nóng nhưng vẫn tỉnh.\"",
+        _ => "Ví dụ: hỏi \"mệt quá\" → \"Vậy bạn nghỉ chút đi. Cần gì thì cứ nhắn tôi.\"",
+    }
+}
+
+/// Reply to a bare /style: the three styles with a sample each, and the current one.
+fn style_menu(current: &str) -> String {
+    let mut t = format!("Giọng trả lời hiện tại: {}.\n", style_name(current));
+    for (i, s) in config::STYLES.iter().enumerate() {
+        t.push_str(&format!(
+            "\n{}. {} – {}",
+            i + 1,
+            style_name(s),
+            style_sample(s)
+        ));
+    }
+    t.push_str("\n\nĐổi bằng: /style đời thường, /style tình cảm hoặc /style hài hước.");
+    t
+}
+
 /// Short sample replies for the `casual` tier: its small model follows examples better than rules.
 fn style_examples(style: &str) -> &'static str {
     match style {
@@ -235,6 +266,7 @@ CÁCH DÙNG\n\
 CÁC LỆNH\n\
 /help – xem hướng dẫn này\n\
 /usage – xem bạn đã dùng bao nhiêu trong tháng (số câu, lượt tìm kiếm, token, chi phí ước tính)\n\
+/style – xem và đổi giọng trả lời (đời thường, tình cảm, hài hước)\n\
 /deep <câu hỏi> – suy nghĩ sâu hơn cho câu khó (chậm và tốn hơn; chỉ dùng được nếu tài khoản được phép)\n\
 /search <câu hỏi> – tìm trên internet ngay, không hỏi lại\n\
 /topics – xem các chủ đề mình đang theo dõi\n\
@@ -507,6 +539,32 @@ fn handle(app: &App, chat_id: i64, text: &str) {
             }
             return tg.send(chat_id, &t);
         }
+        "/style" => {
+            let current = data.style.clone().unwrap_or_else(|| policy.style.clone());
+            if args.trim().is_empty() {
+                return tg.send(chat_id, &style_menu(&current));
+            }
+            let Some(new) = config::parse_style(args) else {
+                return tg.send(
+                    chat_id,
+                    &format!(
+                        "Không có giọng \"{}\".\n\n{}",
+                        args.trim(),
+                        style_menu(&current)
+                    ),
+                );
+            };
+            data.style = Some(new.to_string());
+            persist(app, chat_id, &data);
+            return tg.send(
+                chat_id,
+                &format!(
+                    "Đã đổi sang giọng {}. {}",
+                    style_name(new),
+                    style_sample(new)
+                ),
+            );
+        }
         "/facts" => return tg.send(chat_id, &facts_text(&data.facts)),
         "/topics" => return tg.send(chat_id, &topics_text(&data)),
         "/forget" => {
@@ -722,7 +780,12 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
         NO_CODE_RULE
     };
     // The model does not know the date; without it, search results from months ago pass as today's.
-    let style = cfg.policy(chat_id).map(|p| p.style).unwrap_or_default();
+    let style = data
+        .style
+        .clone()
+        .filter(|s| config::STYLES.contains(&s.as_str()))
+        .or_else(|| cfg.policy(chat_id).map(|p| p.style))
+        .unwrap_or_default();
     let mut system = format!(
         "{SYSTEM_PROMPT}\nHôm nay là ngày {}.\n{rule}\n{}",
         store::date_text(cfg.timezone_offset_hours),
@@ -1574,9 +1637,35 @@ mod tests {
     }
 
     #[test]
+    fn style_menu_lists_all_styles_and_marks_current() {
+        let m = style_menu("tinh_cam");
+        assert!(m.starts_with("Giọng trả lời hiện tại: tình cảm."));
+        for s in ["đời thường", "tình cảm", "hài hước"] {
+            assert!(m.contains(s), "menu thiếu {s}");
+        }
+        assert!(m.chars().count() < 1500);
+    }
+
+    #[test]
+    fn user_style_survives_json_roundtrip_and_reset() {
+        let mut d = store::UserData {
+            style: Some("hai_huoc".into()),
+            ..Default::default()
+        };
+        d.reset_conversation();
+        let back: store::UserData =
+            serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back.style.as_deref(), Some("hai_huoc"));
+        let old: store::UserData =
+            serde_json::from_str(r#"{"messages":[],"month":"","used":0}"#).unwrap();
+        assert_eq!(old.style, None);
+    }
+
+    #[test]
     fn help_mentions_every_command_and_fits_one_message() {
         for cmd in [
-            "/help", "/usage", "/deep", "/search", "/topics", "/facts", "/forget", "/reset",
+            "/help", "/usage", "/style", "/deep", "/search", "/topics", "/facts", "/forget",
+            "/reset",
         ] {
             assert!(HELP.contains(cmd), "/help thiếu {cmd}");
         }

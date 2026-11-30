@@ -188,6 +188,9 @@ pub struct UserData {
     /// After a failed compaction: do not try again until this many messages are stored.
     #[serde(default)]
     pub compact_retry_at: usize,
+    /// Reply tone the person chose with /style; beats the one in `config.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
 }
 
 impl UserData {

@@ -3,6 +3,9 @@
   "allowed_chat_ids": [
     111111111
   ],
+  "users": [
+    { "chat_id": 222222222, "name": "Ví dụ", "style": "hai_huoc" }
+  ],
   "data_dir": "./data",
   "monthly_quota": 500,
   "monthly_budget_usd": 2,

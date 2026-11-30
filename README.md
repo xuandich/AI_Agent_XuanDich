@@ -82,7 +82,7 @@ Sao chép `config.example.json` thành `config.json` và điền thông tin. Fil
 |---|---|
 | `telegram_token` | Token từ [@BotFather](https://t.me/BotFather) |
 | `allowed_chat_ids` | Danh sách `chat_id` được phép dùng với giới hạn mặc định (lấy bằng [@userinfobot](https://t.me/userinfobot)). Có thể để trống nếu đã dùng `users` |
-| `users` | Danh sách người dùng có tên và giới hạn riêng: `chat_id`, `name`, `enabled` (mặc định `true`), `monthly_quota`, `search_limit` (0 = không giới hạn), `monthly_tokens` (0 hoặc bỏ trống = không giới hạn), `monthly_budget_usd` (hạn mức chi phí ước tính; trống = mặc định chung, 0 = không giới hạn), `allow_deep` (mặc định `true`). Mục nào bỏ trống thì dùng mặc định chung. Nếu một `chat_id` có ở cả hai nơi thì `users` thắng (nên `enabled: false` chặn được người đó). Phải còn ít nhất một người được phép, `chat_id` không được trùng |
+| `users` | Danh sách người dùng có tên và giới hạn riêng: `chat_id`, `name`, `enabled` (mặc định `true`), `monthly_quota`, `search_limit` (0 = không giới hạn), `monthly_tokens` (0 hoặc bỏ trống = không giới hạn), `monthly_budget_usd` (hạn mức chi phí ước tính; trống = mặc định chung, 0 = không giới hạn), `allow_deep` (mặc định `true`), `style` (giọng trả lời: `doi_thuong` mặc định, `tinh_cam`, `hai_huoc`). Mục nào bỏ trống thì dùng mặc định chung. Nếu một `chat_id` có ở cả hai nơi thì `users` thắng (nên `enabled: false` chặn được người đó). Phải còn ít nhất một người được phép, `chat_id` không được trùng |
 | `admin` | Trang sửa cấu hình (xem mục "Trang cấu hình"): `listen` (dạng `IP:cổng`, hoặc danh sách `["IP1:cổng", "IP2:cổng"]` để nghe trên nhiều địa chỉ của router; địa chỉ nào chưa bind được, ví dụ giao diện VPN lên sau khi bot khởi động, thì được thử lại mỗi 15 giây và ghi log) và `password` (tối thiểu 8 ký tự). Bỏ mục này để không mở trang |
 | `data_dir` | Thư mục lưu lịch sử. Trên router nên là `/tmp/ai-bot` (RAM) để không hao flash |
 | `monthly_quota` | Số câu tối đa mỗi user mỗi tháng (mặc định 500; `0` = không giới hạn) |
@@ -94,6 +94,16 @@ Sao chép `config.example.json` thành `config.json` và điền thông tin. Fil
 | `kv` | Cloudflare KV: `account_id`, `namespace_id`, `api_token`. Bỏ mục này để chạy chỉ với dữ liệu local |
 | `providers` | Danh sách provider: `kind` (`openai` hoặc `anthropic`), `base_url`, `api_key`, `enabled` |
 | `tiers` | Gán `provider` và `model` cho `classify`, `casual`, `social`, `technical`, `research`. Có thể thêm `max_tokens` cho từng tier (mặc định 1024 / 1024 / 2048 / 4096 / 8192); model suy luận dùng một phần số này để "suy nghĩ", đặt quá thấp sẽ không ra đáp án |
+
+**Giọng trả lời (`style` trong `users`)** — chọn trên trang cấu hình hoặc sửa thẳng trong `config.json`. Bot luôn xưng "tôi", gọi bạn là "bạn".
+
+| `style` | Cảm giác | Ví dụ |
+|---|---|---|
+| `doi_thuong` (mặc định) | Bình dị, nói chuyện hằng ngày, đi thẳng vào vấn đề | Hỏi "mệt quá" → "Vậy bạn nghỉ chút đi. Cần gì thì cứ nhắn tôi." |
+| `tinh_cam` | Ấm áp, quan tâm, ghi nhận cảm xúc trước | Hỏi "mệt quá" → "Nghe là biết bạn vất vả rồi. Có gì cứ kể tôi nghe nhé, hoặc nghỉ một chút cũng tốt." |
+| `hai_huoc` | Dí dỏm, thỉnh thoảng đùa nhẹ; không đùa khi bạn buồn hoặc hỏi chuyện nghiêm túc | Hỏi "chào" → "Chào bạn! Tôi đang trực ca trong cái router đây, nóng nhưng vẫn tỉnh." |
+
+Mỗi người cũng tự đổi được ngay trong chat bằng lệnh `/style` (xem danh sách và giọng đang dùng), `/style tình cảm`, `/style hài hước`, `/style đời thường` (gõ có dấu hay không đều được). Lựa chọn này được lưu cùng dữ liệu người dùng (sao lưu lên KV, không mất khi reboot), có hiệu lực ngay, và **thắng** `style` trong `config.json`; `style` trong config chỉ là giọng mặc định cho người chưa tự chọn. Sửa `style` trong config thì phải khởi động lại bot.
 
 ### Chuẩn bị tài khoản
 

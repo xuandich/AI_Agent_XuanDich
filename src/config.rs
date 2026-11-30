@@ -120,6 +120,18 @@ pub struct Policy {
 
 pub const STYLES: [&str; 3] = ["doi_thuong", "tinh_cam", "hai_huoc"];
 
+/// Style id from what a person typed: the id itself or the Vietnamese name, with or without
+/// accents ("tinh_cam", "tình cảm", "hai huoc").
+pub fn parse_style(input: &str) -> Option<&'static str> {
+    let t = input.trim().to_lowercase().replace([' ', '-'], "_");
+    match t.as_str() {
+        "doi_thuong" | "đời_thường" | "đời_thuờng" | "1" => Some(STYLES[0]),
+        "tinh_cam" | "tình_cảm" | "2" => Some(STYLES[1]),
+        "hai_huoc" | "hài_hước" | "3" => Some(STYLES[2]),
+        _ => None,
+    }
+}
+
 /// Price of one model in USD per million tokens, used only to estimate each person's spend.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Price {
@@ -533,6 +545,18 @@ mod tests {
         assert_eq!(c.policy(1).unwrap().style, "doi_thuong");
         let bad = sample(r#""users":[{"chat_id":7,"style":"la_het"}],"#);
         assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn parse_style_accepts_ids_and_vietnamese_names() {
+        assert_eq!(parse_style("tinh_cam"), Some("tinh_cam"));
+        assert_eq!(parse_style(" Tình Cảm "), Some("tinh_cam"));
+        assert_eq!(parse_style("hài hước"), Some("hai_huoc"));
+        assert_eq!(parse_style("hai huoc"), Some("hai_huoc"));
+        assert_eq!(parse_style("đời thường"), Some("doi_thuong"));
+        assert_eq!(parse_style("2"), Some("tinh_cam"));
+        assert_eq!(parse_style("la het"), None);
+        assert_eq!(parse_style(""), None);
     }
 
     #[test]

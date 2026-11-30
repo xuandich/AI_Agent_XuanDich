@@ -153,6 +153,11 @@ function boolField(label, value) {
   const i = document.createElement('input'); i.type = 'checkbox'; i.checked = value; l.appendChild(i);
   return [l, () => i.checked];
 }
+const STYLE_SAMPLES = {
+  doi_thuong: 'Hỏi "mệt quá" → "Vậy bạn nghỉ chút đi. Cần gì thì cứ nhắn tôi."',
+  tinh_cam: 'Hỏi "mệt quá" → "Nghe là biết bạn vất vả rồi. Có gì cứ kể tôi nghe nhé, hoặc nghỉ một chút cũng tốt."',
+  hai_huoc: 'Hỏi "chào" → "Chào bạn! Tôi đang trực ca trong cái router đây, nóng nhưng vẫn tỉnh."'
+};
 function styleField(value) {
   const l = document.createElement('label'); l.className = 'row';
   const sp = document.createElement('span'); sp.textContent = 'Giọng trả lời'; l.appendChild(sp);
@@ -161,7 +166,10 @@ function styleField(value) {
     const o = document.createElement('option'); o.value = v; o.textContent = t; s.appendChild(o);
   }
   s.value = value || 'doi_thuong'; l.appendChild(s);
-  return [l, () => s.value];
+  const ex = document.createElement('div'); ex.className = 'row';
+  const show = () => { ex.textContent = 'Ví dụ: ' + STYLE_SAMPLES[s.value]; };
+  show(); s.addEventListener('change', show);
+  return [l, () => s.value, ex];
 }
 function btn(text, fn, cls) {
   const b = document.createElement('button'); b.textContent = text; b.onclick = fn;
@@ -184,8 +192,8 @@ function userCard(u, defs) {
   const [tL, tokens] = numField('Token/tháng', u.monthly_tokens, 'trống hoặc 0 = không giới hạn');
   const [bL, budget] = numField('USD/tháng', u.monthly_budget_usd, (defs.monthly_budget_usd ? 'mặc định $' + defs.monthly_budget_usd : 'mặc định: không giới hạn'), 'any');
   const [dL, deep] = boolField('Cho dùng /deep', u.allow_deep);
-  const [yL, style] = styleField(u.style);
-  [nameL, idL, enL, qL, sL, tL, bL, dL, yL].forEach(x => fs.appendChild(x));
+  const [yL, style, yEx] = styleField(u.style);
+  [nameL, idL, enL, qL, sL, tL, bL, dL, yL, yEx].forEach(x => fs.appendChild(x));
   const st = u.stats || {};
   const info = document.createElement('div'); info.className = 'row';
   const tiers = Object.entries(st.tier_counts || {}).map(([k, n]) => k + ' ' + n).join(' · ');

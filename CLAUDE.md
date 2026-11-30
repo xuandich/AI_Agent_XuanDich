@@ -6,7 +6,8 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 - Trả lời bằng tiếng Việt.
 - Commit message **rất ngắn**, **không co-author** (không thêm dòng `Co-Authored-By`). Chỉ commit khi được bảo; push chỉ khi được bảo "push".
 - Không bao giờ đưa khóa/token vào commit, log hay câu trả lời. `config.json` chứa khóa thật, bị `.gitignore`, chmod 600. Chỉ `config.example.json` (placeholder) được commit. Quét khóa trước mỗi commit.
-- Chủ dự án tự deploy lên router. Không tự deploy.
+- Chỉ deploy khi chủ dự án bảo. Khi đã bảo "deploy" thì làm luôn (commit rồi deploy), không hỏi lại IP hay xin xác nhận. Giữ chốt an toàn của `deploy.sh`: không tự dùng `FORCE=1` khi config router đã bị sửa khác lần trước, mà báo lại.
+- Router có 2 IP: LAN `192.168.2.1`, ZeroTier `192.168.191.2` (trang admin cổng 8088 nghe cả hai). Deploy: `deploy/deploy.sh root@192.168.2.1`, thử ZeroTier nếu LAN không tới được.
 - Claude (Anthropic) chỉ là provider **để sẵn, đang tắt** (`enabled: false`). Hiện dùng DeepSeek + Cloudflare.
 - Báo cáo trung thực: cái gì đã kiểm chứng, cái gì chưa (ví dụ chưa thử trên router thật, chưa thử CI trên GitHub).
 
@@ -30,6 +31,7 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 
 ## Người dùng và trang cấu hình
 - Whitelist = `users` (enabled) ∪ `allowed_chat_ids`; `users` thắng khi trùng id. Mỗi người có thể có `monthly_quota`, `search_limit`, `monthly_tokens` (bỏ trống = mặc định chung; 0 = không giới hạn; số khác = giới hạn đó. `monthly_quota` và `web_search.monthly_limit` chung cũng vậy), `monthly_tokens`, `allow_deep` (`Config::policy`). `allow_deep=false` chặn `/deep` và hạ tier `research` xuống `technical`.
+- **Giọng trả lời:** `users[].style` = `doi_thuong` (mặc định) / `tinh_cam` / `hai_huoc`, chọn trên trang admin. Xưng "tôi - bạn". Prompt gồm `TONE_BASE` + `style_rule` (`tone_prompt` trong `main.rs`); riêng tier `casual` có thêm ví dụ mẫu (`style_examples`) vì model nhỏ bám ví dụ tốt hơn quy tắc. `Config::parse` từ chối giá trị lạ. Người dùng tự đổi bằng `/style` (lưu ở `UserData.style`, thắng config, có hiệu lực ngay, `config::parse_style` nhận cả tên tiếng Việt); config chỉ là giá trị mặc định. Đã thử: đời thường và tình cảm rõ, hài hước còn nhạt (tier `social` gần như không đùa).
 - Token đếm trong `UserData` (`tokens_in/out`, reset cùng tháng), chỉ tính model trả lời; không tính phân loại/tóm tắt.
 - Trang admin (`src/admin.rs` + `admin.html`, `std::net`, không thêm crate): bind IP LAN, HTTP Basic với `admin.password`, khóa hiện `********` và được ghép lại khi lưu, `Config::parse` kiểm tra trước khi ghi, ghi atomic chmod 600, 5 bản `config.json.bak1..5` xoay vòng, POST đòi header `X-Requested-With`. Config chỉ đọc lúc khởi động nên có nút Khởi động lại (thoát sạch, procd respawn).
 - Xoá dữ liệu người dùng từ trang admin qua `wipe_user`: giữ bộ đếm tháng, lấy `user_lock` (mỗi người một khóa, `handle` cũng giữ) và đẩy KV sau khi xoá.
@@ -63,6 +65,7 @@ cargo test                                   # ~122 test, vài test live bị ig
 cargo test live_web_search -- --ignored --nocapture   # gọi search thật (CLAUDE_SEARCH_MODEL=claude-haiku-5-5 để thử Claude)
 cargo test live_labels -- --ignored --nocapture       # phân loại thật trên vài câu mẫu
 cargo test live_neurons -- --ignored --nocapture      # đọc neuron Cloudflare thật
+cargo test live_style -- --ignored --nocapture        # thử giọng trả lời (3 kiểu × vài câu), tốn token
 cargo build --release
 ./start.sh   ./stop.sh                      # chạy/dừng bot trên Ubuntu (log /tmp/ai-bot.log)
 ```
@@ -77,6 +80,8 @@ Cross-compile ARM: `cargo-zigbuild` + Zig (venv `~/.local/zigenv`), target `armv
 - Kế hoạch phát triển: xem `PlanToDev/README.md`. Thứ tự đề nghị: ghi log quyết định (03) → bộ mẫu phân loại (01) → học từ phản hồi `/sai`, `/deep` (02) → đo → tự học thật (04).
 
 ## Bài học đã gặp (tránh lặp lại)
+- Test live đọc `config.json` của máy dev (hoặc `TEST_CONFIG`), model thật là model trong file đó. Dev từng trỏ cả `casual` và `social` về `claude-haiku-5-5`, nên kết quả không đại diện cho Cloudflare/DeepSeek trên router. Báo rõ điều này khi báo cáo test.
+- Config chỉ đọc lúc khởi động: đổi trên trang admin xong phải bấm Khởi động lại.
 - DeepSeek search tốn 8–13k token mỗi câu, ước lượng ban đầu 500–1500 là sai. Phải thêm ngày hôm nay vào prompt.
 - Bộ phân loại: định nghĩa `casual` từng quá hẹp nên câu "bạn là ai?" đi sang DeepSeek. Mỗi lần sửa `CLASSIFY_PROMPT` cần chạy lại `live_labels`.
 - Test chạy thật tốn token và cần `config.json`, nên đều đánh `#[ignore]`.
