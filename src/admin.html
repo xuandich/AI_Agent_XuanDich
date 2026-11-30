@@ -48,7 +48,7 @@
 <div id="v-users" hidden>
   <div class="bar"><button class="main" id="saveusers">Lưu người dùng</button>
   <button id="adduser">+ Thêm người</button><button id="reloadusers">Nạp lại</button></div>
-  <small id="udef"></small>
+  <small id="udef"></small><br><small id="bal"></small>
   <div id="ulist"></div>
   <small>Ô để trống = dùng mặc định chung. Ô có số = giới hạn theo số đó; nhập 0 = không giới hạn (cả ba ô: Câu, Tìm kiếm, Token). “Tắt” chặn người đó nhưng giữ dữ liệu.
   Lưu chỉ ghi file (cần Khởi động lại để áp dụng). Các nút Xoá có hiệu lực ngay và không hoàn tác được; bộ đếm tháng được giữ nguyên.</small>
@@ -209,6 +209,7 @@ async function loadUsers() {
     for (const u of d.users) { const c = userCard(u, d.defaults); userRows.push(c); box.appendChild(c.el); }
     window._udefs = d.defaults;
     clearMsg();
+    api('/api/balance').then(t => { $('bal').textContent = t; }).catch(e => { $('bal').textContent = 'Số dư nhà cung cấp: ' + e.message; });
   } catch (e) { msg('Lỗi: ' + e.message, false); }
 }
 

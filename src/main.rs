@@ -1,5 +1,6 @@
 mod admin;
 mod backup;
+mod balance;
 mod cfusage;
 mod config;
 mod format;
@@ -767,6 +768,7 @@ fn start_admin(app: &Arc<App>, config_path: &str) {
     let for_restart = app.clone();
     let for_stats = app.clone();
     let for_wipe = app.clone();
+    let for_balance = app.clone();
     let ctx = admin::Ctx {
         path: config_path.to_string(),
         password: a.password.clone(),
@@ -777,6 +779,11 @@ fn start_admin(app: &Arc<App>, config_path: &str) {
         }),
         user_stats: Box::new(move |id| user_stats(&for_stats, id)),
         wipe_user: Box::new(move |id, kind| wipe_user(&for_wipe, id, kind)),
+        balance: Box::new(move || {
+            let p = balance::deepseek_provider(&for_balance.cfg)
+                .ok_or("không có provider DeepSeek đang bật")?;
+            balance::deepseek_line(p)
+        }),
     };
     match admin::spawn(&a.listen, ctx) {
         Ok(()) => eprintln!("trang cấu hình: http://{}/", a.listen),

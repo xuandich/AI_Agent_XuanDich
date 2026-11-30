@@ -37,6 +37,8 @@ pub struct Ctx {
     /// Erase stored data of one person: kind is "conversation", "facts" or "all".
     /// Monthly counters are kept, so wiping can never be used to dodge a limit.
     pub wipe_user: WipeFn,
+    /// Provider account balance as one line of text (DeepSeek); an error text if unavailable.
+    pub balance: Box<dyn Fn() -> Result<String, String> + Send + Sync>,
 }
 
 pub struct Resp {
@@ -191,6 +193,10 @@ pub fn route(
         ("GET", "/api/default") => match default_config(&ctx.path) {
             Ok(v) => Resp::new(200, "application/json", v),
             Err(e) => Resp::text(400, e),
+        },
+        ("GET", "/api/balance") => match (ctx.balance)() {
+            Ok(t) => Resp::text(200, t),
+            Err(e) => Resp::text(502, e),
         },
         ("GET", "/api/users") => match users_json(ctx) {
             Ok(v) => Resp::new(200, "application/json", v),
@@ -523,6 +529,7 @@ mod tests {
             path,
             password: "hunter2hunter2".into(),
             on_restart: Box::new(|| {}),
+            balance: Box::new(|| Ok("DeepSeek còn: 1.00 USD".into())),
             user_stats: Box::new(|id| serde_json::json!({"used": id, "tokens_in": 7})),
             wipe_user: Box::new(|id, kind| {
                 if id == 666 {
@@ -819,5 +826,15 @@ mod tests {
             .status,
             403
         );
+    }
+
+    #[test]
+    fn balance_is_for_the_logged_in_admin_only() {
+        let c = ctx("balance");
+        let no = hdr(None, false);
+        assert_eq!(route(&c, "GET", "/api/balance", &no, b"").status, 401);
+        let h = hdr(Some("hunter2hunter2"), false);
+        let r = route(&c, "GET", "/api/balance", &h, b"");
+        assert_eq!((r.status, r.body.as_str()), (200, "DeepSeek còn: 1.00 USD"));
     }
 }
