@@ -188,12 +188,17 @@ pub fn classify(
     let valid: Vec<u32> = topics.iter().map(|t| t.0).collect();
     let last = prior.map(|p| p.topic).filter(|t| valid.contains(t));
     let (p, model) = cfg.resolve("classify");
-    match llm::chat(
-        p,
-        model,
-        &build_prompt(text, prior, topics),
-        cfg.max_tokens("classify"),
-    ) {
+    let msgs = build_prompt(text, prior, topics);
+    let res = llm::chat(p, model, &msgs, cfg.max_tokens("classify")).or_else(|e| {
+        match cfg.classify_backup() {
+            Some((bp, bm, effort, max)) => {
+                eprintln!("classify lỗi ({e}), thử classify_backup {bm}");
+                llm::chat_usage(bp, bm, &msgs, max, effort).map(|(t, _)| t)
+            }
+            None => Err(e),
+        }
+    });
+    match res {
         Ok(r) => Classification {
             tier: parse_label(&r).into(),
             topic: parse_topic(&r, &valid, last),

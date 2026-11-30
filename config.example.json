@@ -49,6 +49,11 @@
       "provider": "cloudflare",
       "model": "@cf/openai/gpt-oss-20b"
     },
+    "classify_backup": {
+      "provider": "claude",
+      "model": "claude-haiku-5-5",
+      "effort": "low"
+    },
     "casual": {
       "provider": "cloudflare",
       "model": "@cf/openai/gpt-oss-20b"
