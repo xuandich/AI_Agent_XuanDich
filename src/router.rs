@@ -406,7 +406,8 @@ mod tests {
     #[test]
     #[ignore]
     fn live_labels() {
-        let cfg = Config::load("config.json").expect("config.json");
+        let path = std::env::var("TEST_CONFIG").unwrap_or("config.json".into());
+        let cfg = Config::load(&path).expect("config");
         let cases = [
             ("bạn là ai? hay là cái gì?", "casual"),
             ("mày tên gì", "casual"),

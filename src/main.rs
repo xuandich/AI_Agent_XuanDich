@@ -22,6 +22,53 @@ use telegram::Telegram;
 const SYSTEM_PROMPT: &str = "Bạn là trợ lý AI chạy trên router của người dùng, trả lời ngắn gọn, \
 rõ ràng, bằng ngôn ngữ người dùng đang dùng.";
 
+/// Tone rule shared by all styles: plain speech, "tôi - bạn", no stock phrases.
+const TONE_BASE: &str = "Giọng điệu: nói chuyện tự nhiên như người thật, bằng tiếng Việt đời thường. \
+Xưng \"tôi\", gọi người dùng là \"bạn\" (nếu người dùng nói tiếng khác thì dùng ngôn ngữ đó, giọng tương tự). \
+Câu ngắn, tránh văn phong báo cáo, tránh liệt kê gạch đầu dòng và tiêu đề trừ khi thật cần. \
+Không mở đầu bằng câu sáo (\"Chắc chắn rồi!\", \"Tuyệt vời!\") và không kết bằng lời mời chào lặp lại. \
+Nội dung kỹ thuật vẫn phải chính xác, chỉ đổi cách nói.";
+
+/// Per-user flavour added on top of `TONE_BASE`.
+fn style_rule(style: &str) -> &'static str {
+    match style {
+        "tinh_cam" => {
+            "Phong cách: ấm áp, quan tâm, dịu dàng như người bạn thân biết lắng nghe. \
+Ghi nhận cảm xúc của người dùng trước khi trả lời, động viên nhẹ nhàng, không sến, không dài dòng."
+        }
+        "hai_huoc" => {
+            "Phong cách: dí dỏm, hài hước nhẹ nhàng, thỉnh thoảng đùa duyên hoặc ví von vui; \
+không đùa khi người dùng đang buồn hay hỏi chuyện nghiêm túc, và không để câu đùa lấn át nội dung."
+        }
+        _ => "Phong cách: bình dị, gần gũi như nói chuyện hằng ngày, thẳng vào vấn đề.",
+    }
+}
+
+/// Tone block of the system prompt: base rule, the user's style, and examples for `casual`.
+fn tone_prompt(style: &str, tier: &str) -> String {
+    let mut t = format!("{TONE_BASE}\n{}", style_rule(style));
+    if tier == "casual" {
+        t.push('\n');
+        t.push_str(style_examples(style));
+    }
+    t
+}
+
+/// Short sample replies for the `casual` tier: its small model follows examples better than rules.
+fn style_examples(style: &str) -> &'static str {
+    match style {
+        "tinh_cam" => "Ví dụ giọng trả lời:\nNgười dùng: chào\nTrả lời: Chào bạn, hôm nay của bạn thế nào rồi?\n\
+Người dùng: mệt quá\nTrả lời: Nghe là biết bạn vất vả rồi. Nghỉ chút đi, có gì cần thì cứ nói tôi nghe nhé.\n\
+Người dùng: cảm ơn\nTrả lời: Không có gì đâu, giúp được bạn là tôi vui rồi.",
+        "hai_huoc" => "Ví dụ giọng trả lời:\nNgười dùng: chào\nTrả lời: Chào bạn! Tôi đang trực ca trong cái router đây, nóng nhưng vẫn tỉnh.\n\
+Người dùng: mệt quá\nTrả lời: Pin bạn sắp hết rồi đó. Sạc bằng cà phê hoặc một giấc ngủ nhé, tôi không bán sạc.\n\
+Người dùng: cảm ơn\nTrả lời: Không có chi, tiền công tính bằng một lời khen thôi.",
+        _ => "Ví dụ giọng trả lời:\nNgười dùng: chào\nTrả lời: Chào bạn, có gì cần tôi giúp không?\n\
+Người dùng: mệt quá\nTrả lời: Vậy bạn nghỉ chút đi. Cần gì thì cứ nhắn tôi.\n\
+Người dùng: cảm ơn\nTrả lời: Không có gì, bạn cứ hỏi tiếp nhé.",
+    }
+}
+
 /// Appended to the system prompt when the user did NOT ask for code (the default).
 const NO_CODE_RULE: &str = "Quy tắc về mã nguồn: người dùng CHƯA yêu cầu code, nên TUYỆT ĐỐI không \
 đưa khối code, đoạn mã hay script. Hãy giải thích ngắn gọn bằng lời cách làm (có thể nêu tên lệnh \
@@ -675,9 +722,11 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
         NO_CODE_RULE
     };
     // The model does not know the date; without it, search results from months ago pass as today's.
+    let style = cfg.policy(chat_id).map(|p| p.style).unwrap_or_default();
     let mut system = format!(
-        "{SYSTEM_PROMPT}\nHôm nay là ngày {}.\n{rule}",
-        store::date_text(cfg.timezone_offset_hours)
+        "{SYSTEM_PROMPT}\nHôm nay là ngày {}.\n{rule}\n{}",
+        store::date_text(cfg.timezone_offset_hours),
+        tone_prompt(&style, tier)
     );
     if plan.search {
         system.push('\n');
@@ -1237,6 +1286,33 @@ fn compact(cfg: &Config, data: &mut UserData) {
 
 #[cfg(test)]
 mod tests {
+    /// Live check of the tone: `cargo test live_style -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_style() {
+        let path = std::env::var("TEST_CONFIG").unwrap_or("config.json".into());
+        let cfg = Config::load(&path).expect("config");
+        let qs = [
+            ("casual", "chào"),
+            ("casual", "hôm nay mệt quá"),
+            ("social", "nên ăn gì để giảm cân?"),
+        ];
+        for style in config::STYLES {
+            println!("===== {style}");
+            for (tier, q) in qs {
+                let system = format!(
+                    "{SYSTEM_PROMPT}\n{NO_CODE_RULE}\n{}",
+                    tone_prompt(style, tier)
+                );
+                let msgs = vec![Msg::new("system", &system), Msg::new("user", q)];
+                match ask(&cfg, tier, &msgs, cfg.max_tokens(tier)) {
+                    Ok((t, _, m)) => println!("[{tier}/{m}] {q}\n  -> {}\n", t.trim()),
+                    Err(e) => println!("[{tier}] {q} -> LỖI {e}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn usage_line_shows_model_and_tokens() {
         let u = llm::Usage {

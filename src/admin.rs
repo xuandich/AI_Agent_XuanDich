@@ -409,7 +409,7 @@ fn users_json(ctx: &Ctx) -> Result<String, String> {
                 "chat_id": u.chat_id, "name": u.name, "enabled": u.enabled,
                 "monthly_quota": u.monthly_quota, "search_limit": u.search_limit,
                 "monthly_tokens": u.monthly_tokens, "monthly_budget_usd": u.monthly_budget_usd,
-                "allow_deep": u.allow_deep,
+                "allow_deep": u.allow_deep, "style": u.style,
             })
         })
         .collect();
@@ -419,7 +419,7 @@ fn users_json(ctx: &Ctx) -> Result<String, String> {
             rows.push(serde_json::json!({
                 "chat_id": id, "name": "", "enabled": true, "monthly_quota": null,
                 "search_limit": null, "monthly_tokens": null, "monthly_budget_usd": null,
-                "allow_deep": true,
+                "allow_deep": true, "style": null,
             }));
         }
     }

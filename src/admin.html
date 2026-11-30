@@ -153,6 +153,16 @@ function boolField(label, value) {
   const i = document.createElement('input'); i.type = 'checkbox'; i.checked = value; l.appendChild(i);
   return [l, () => i.checked];
 }
+function styleField(value) {
+  const l = document.createElement('label'); l.className = 'row';
+  const sp = document.createElement('span'); sp.textContent = 'Giọng trả lời'; l.appendChild(sp);
+  const s = document.createElement('select');
+  for (const [v, t] of [['doi_thuong', 'Đời thường'], ['tinh_cam', 'Tình cảm'], ['hai_huoc', 'Hài hước']]) {
+    const o = document.createElement('option'); o.value = v; o.textContent = t; s.appendChild(o);
+  }
+  s.value = value || 'doi_thuong'; l.appendChild(s);
+  return [l, () => s.value];
+}
 function btn(text, fn, cls) {
   const b = document.createElement('button'); b.textContent = text; b.onclick = fn;
   if (cls) b.className = cls; return b;
@@ -174,7 +184,8 @@ function userCard(u, defs) {
   const [tL, tokens] = numField('Token/tháng', u.monthly_tokens, 'trống hoặc 0 = không giới hạn');
   const [bL, budget] = numField('USD/tháng', u.monthly_budget_usd, (defs.monthly_budget_usd ? 'mặc định $' + defs.monthly_budget_usd : 'mặc định: không giới hạn'), 'any');
   const [dL, deep] = boolField('Cho dùng /deep', u.allow_deep);
-  [nameL, idL, enL, qL, sL, tL, bL, dL].forEach(x => fs.appendChild(x));
+  const [yL, style] = styleField(u.style);
+  [nameL, idL, enL, qL, sL, tL, bL, dL, yL].forEach(x => fs.appendChild(x));
   const st = u.stats || {};
   const info = document.createElement('div'); info.className = 'row';
   const tiers = Object.entries(st.tier_counts || {}).map(([k, n]) => k + ' ' + n).join(' · ');
@@ -206,7 +217,7 @@ function userCard(u, defs) {
   const refreshLegend = () => { lg.textContent = (name() || 'Người dùng') + ' · ' + (id() ?? '?'); };
   refreshLegend(); fs.addEventListener('input', refreshLegend);
   return {el: fs, get: () => ({chat_id: id(), name: name(), enabled: enabled(), monthly_quota: quota(),
-    search_limit: search(), monthly_tokens: tokens(), monthly_budget_usd: budget(), allow_deep: deep()})};
+    search_limit: search(), monthly_tokens: tokens(), monthly_budget_usd: budget(), allow_deep: deep(), style: style()})};
 }
 
 async function loadUsers() {

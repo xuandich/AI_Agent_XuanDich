@@ -99,6 +99,9 @@ pub struct UserCfg {
     /// false: no `/deep`, and the classifier's "research" tier is downgraded to "technical".
     #[serde(default = "yes")]
     pub allow_deep: bool,
+    /// Reply tone: "doi_thuong" (default), "tinh_cam" or "hai_huoc".
+    #[serde(default)]
+    pub style: Option<String>,
 }
 
 /// The limits that apply to one person once the defaults are filled in.
@@ -111,7 +114,11 @@ pub struct Policy {
     /// None = no dollar cap.
     pub budget_usd: Option<f64>,
     pub allow_deep: bool,
+    /// One of `STYLES`; "doi_thuong" when unset.
+    pub style: String,
 }
+
+pub const STYLES: [&str; 3] = ["doi_thuong", "tinh_cam", "hai_huoc"];
 
 /// Price of one model in USD per million tokens, used only to estimate each person's spend.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -254,6 +261,11 @@ impl Config {
             if !seen.insert(u.chat_id) {
                 return Err(format!("users: chat_id {} bị trùng", u.chat_id));
             }
+            if let Some(s) = u.style.as_deref().filter(|s| !STYLES.contains(s)) {
+                return Err(format!(
+                    "users: style '{s}' không hợp lệ (doi_thuong, tinh_cam, hai_huoc)"
+                ));
+            }
         }
         let bad_price = cfg
             .pricing
@@ -316,6 +328,7 @@ impl Config {
                 monthly_tokens: u.monthly_tokens.filter(|&t| t != 0),
                 budget_usd: self.budget_of(u.monthly_budget_usd),
                 allow_deep: u.allow_deep,
+                style: u.style.clone().unwrap_or_else(|| STYLES[0].to_string()),
             }),
             None => self.allowed_chat_ids.contains(&chat_id).then_some(Policy {
                 quota: self.monthly_quota,
@@ -323,6 +336,7 @@ impl Config {
                 monthly_tokens: None,
                 budget_usd: self.budget_of(None),
                 allow_deep: true,
+                style: STYLES[0].to_string(),
             }),
         }
     }
@@ -508,6 +522,17 @@ mod tests {
         assert_eq!((p4.quota, p4.monthly_tokens), (0, None)); // 0 = unlimited, kept as 0 for quota
         assert_eq!(c.policy(4).unwrap().quota, 100);
         assert!(c.policy(99).is_none());
+    }
+
+    #[test]
+    fn user_style_defaults_and_is_validated() {
+        let ok = sample(r#""users":[{"chat_id":7,"style":"hai_huoc"},{"chat_id":8}],"#);
+        let c = Config::parse(&ok).unwrap();
+        assert_eq!(c.policy(7).unwrap().style, "hai_huoc");
+        assert_eq!(c.policy(8).unwrap().style, "doi_thuong");
+        assert_eq!(c.policy(1).unwrap().style, "doi_thuong");
+        let bad = sample(r#""users":[{"chat_id":7,"style":"la_het"}],"#);
+        assert!(Config::parse(&bad).is_err());
     }
 
     #[test]
