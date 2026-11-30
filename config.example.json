@@ -9,7 +9,8 @@
   "pricing": {
     "deepseek-chat": { "input": 0, "output": 0 },
     "deepseek-reasoner": { "input": 0, "output": 0 },
-    "deepseek-flash": { "input": 0, "output": 0 },
+    "deepseek-flash": { "input": 0.3, "output": 1.2 },
+    "deepseek-v4-pro": { "input": 1.32, "output": 3.96 },
     "claude-haiku-5-5": { "input": 0.1, "output": 0.5 },
     "claude-sonnet-5-5": { "input": 2, "output": 10 }
   },
