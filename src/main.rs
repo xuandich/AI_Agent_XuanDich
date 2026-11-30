@@ -1057,7 +1057,7 @@ FACTS:\n\
 đã nói rõ), mỗi dòng một sự thật. Nếu không có sự thật mới, viết: (không có)\n\
 SUMMARY:\n\
 - tóm tắt cập nhật của CHỦ ĐỀ NÀY: các chủ đề con, dự án, quyết định đã chốt, việc còn dang dở; \
-tối đa 100 từ, gạch đầu dòng ngắn. Giữ nguyên các mục cũ còn đúng. Nếu chưa có gì đáng nhớ, viết: \
+tối đa 200 từ, gạch đầu dòng ngắn. Giữ nguyên các mục cũ còn đúng. Nếu chưa có gì đáng nhớ, viết: \
 (chưa có)\n\
 TITLE:\n\
 tên ngắn gọn của chủ đề (tối đa 6 từ), đặt theo điều thực sự đang bàn, không chép nguyên câu hỏi đầu \

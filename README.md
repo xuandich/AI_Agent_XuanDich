@@ -38,9 +38,9 @@ Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một 
 | Thành phần | Giới hạn |
 |---|---|
 | Tin gần nhất của chủ đề | 4 (casual), 6 (social), 10 (technical, research); mỗi tin tối đa 2.000 ký tự |
-| Chủ đề | tối đa 8; chủ đề lâu không dùng nhất bị loại |
-| Sự thật về người dùng (`facts`) | tối đa 30 mục, chỉ thêm mới (xoá bằng `/forget`) |
-| Tóm tắt mỗi chủ đề | khoảng 100 từ |
+| Chủ đề | tối đa 16; chủ đề lâu không dùng nhất bị loại |
+| Sự thật về người dùng (`facts`) | tối đa 60 mục, chỉ thêm mới (xoá bằng `/forget`) |
+| Tóm tắt mỗi chủ đề | khoảng 200 từ |
 | Lịch sử lưu trên máy | tối đa 60 tin, mỗi tin tối đa 4.000 ký tự |
 
 - **Hạn chế chủ đề na ná nhau:** bộ phân loại được dặn chọn chủ đề có sẵn khi còn nghi ngờ, chỉ nói `new` khi rõ ràng khác mọi chủ đề đã có. Nếu vẫn nói `new`, bot so tên chủ đề mới với các chủ đề cũ (so từ khoá chung, bỏ từ thừa như "làm sao", "thế nào"; cần chung ít nhất 2 từ và ít nhất 60% tổng số từ khoá) và dùng lại chủ đề cũ nếu giống rõ ràng. Lần nén đầu tiên, model đặt lại tên ngắn gọn cho chủ đề để lần phân loại sau dễ khớp hơn. Câu chào và nói chuyện phiếm (`casual`) không bao giờ tạo chủ đề mới.

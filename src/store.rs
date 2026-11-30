@@ -11,9 +11,9 @@ pub const KEEP_RECENT: usize = 10;
 pub const COMPACT_EVERY: usize = 20;
 /// Hard cap: if compaction keeps failing, the oldest messages are dropped instead of growing forever.
 pub const MAX_MESSAGES: usize = 60;
-pub const MAX_FACTS: usize = 30;
+pub const MAX_FACTS: usize = 60;
 /// Conversation topics kept per user; the least recently used one is dropped past this.
-pub const MAX_TOPICS: usize = 8;
+pub const MAX_TOPICS: usize = 16;
 const TITLE_CHARS: usize = 60;
 /// Longest message kept in history (chars); the full reply is still sent to Telegram.
 const STORE_CHARS: usize = 4000;
@@ -917,9 +917,10 @@ mod tests {
             "".into(),
         ]);
         assert_eq!(d.facts.len(), 1);
-        d.add_facts((0..40).map(|i| format!("fact {i}")).collect());
+        let n = MAX_FACTS + 10; // more than fit: the oldest go, the newest stay
+        d.add_facts((0..n).map(|i| format!("fact {i}")).collect());
         assert_eq!(d.facts.len(), MAX_FACTS);
-        assert_eq!(d.facts.last().unwrap(), "fact 39");
+        assert_eq!(d.facts.last().unwrap(), &format!("fact {}", n - 1));
     }
 
     #[test]
