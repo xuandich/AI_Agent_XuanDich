@@ -145,14 +145,27 @@ fn spawn_worker(app: Arc<App>, chat_id: i64) -> mpsc::Sender<String> {
     tx
 }
 
-const HELP: &str = "Cứ nhắn tin để trò chuyện.\n\
-/usage – xem quota tháng\n\
-/reset – xoá lịch sử hội thoại (giữ những gì đã nhớ về bạn)\n\
-/facts – xem những gì bot nhớ về bạn\n\
-/topics – xem các chủ đề bot đang theo dõi\n\
-/forget – xoá những gì bot nhớ về bạn\n\
-/deep <câu hỏi> – dùng model mạnh nhất cho câu này\n\
-/search <câu hỏi> – tìm trên internet (tốn nhiều token)";
+const HELP: &str = "Xin chào! Mình là bot trò chuyện AI. Cứ nhắn tin bình thường để hỏi đáp, nhờ giải thích hay phân tích.\n\
+\n\
+CÁCH DÙNG\n\
+• Nhắn thẳng câu hỏi. Mình tự chọn cách trả lời phù hợp: chào hỏi thì trả lời nhanh, câu khó thì suy nghĩ kỹ hơn.\n\
+• Mình nhớ cuộc trò chuyện theo từng chủ đề, nên bạn có thể hỏi tiếp mà không cần nhắc lại.\n\
+• Mình không gửi code trừ khi bạn yêu cầu rõ (ví dụ \"viết code…\", \"cho mình đoạn mã…\").\n\
+• Câu cần thông tin mới (tin tức, giá cả, thời tiết, \"hôm nay\"…): mình sẽ hỏi bạn có muốn tìm trên internet không. Trả lời \"có\" hoặc \"không\". Tìm kiếm tốn nhiều lượt dùng nên mỗi tháng có giới hạn.\n\
+\n\
+CÁC LỆNH\n\
+/help – xem hướng dẫn này\n\
+/usage – xem bạn đã dùng bao nhiêu trong tháng (số câu, lượt tìm kiếm, token, chi phí ước tính)\n\
+/deep <câu hỏi> – suy nghĩ sâu hơn cho câu khó (chậm và tốn hơn; chỉ dùng được nếu tài khoản được phép)\n\
+/search <câu hỏi> – tìm trên internet ngay, không hỏi lại\n\
+/topics – xem các chủ đề mình đang theo dõi\n\
+/facts – xem những gì mình nhớ về bạn\n\
+/forget – xoá những gì mình nhớ về bạn\n\
+/reset – xoá lịch sử hội thoại và các chủ đề (giữ phần mình nhớ về bạn)\n\
+\n\
+LƯU Ý\n\
+• Cuối mỗi câu trả lời có một dòng nhỏ cho biết model đã dùng và số token.\n\
+• Mỗi tháng có hạn mức về số câu, token và chi phí. Hết hạn mức thì chờ sang tháng sau hoặc liên hệ người quản lý.";
 
 /// "/deep@bot câu hỏi" -> ("/deep", "câu hỏi"); anything not starting with '/' -> ("", text).
 fn parse_command(text: &str) -> (String, &str) {
@@ -1385,6 +1398,18 @@ mod tests {
         assert_eq!(d.tokens_total(), 19_600_000);
         d.roll_month(0);
         assert!(d.model_tokens.is_empty() && d.cost_usd(&prices()) == 0.0);
+    }
+
+    #[test]
+    fn help_mentions_every_command_and_fits_one_message() {
+        for cmd in [
+            "/help", "/usage", "/deep", "/search", "/topics", "/facts", "/forget", "/reset",
+        ] {
+            assert!(HELP.contains(cmd), "/help thiếu {cmd}");
+        }
+        assert!(HELP.chars().count() < 3500, "dài quá một tin Telegram");
+        // formatted like any reply: the HTML conversion must keep the text readable
+        assert!(!format::to_html(HELP).is_empty());
     }
 
     #[test]
