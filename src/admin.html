@@ -233,7 +233,11 @@ $('reloadusers').onclick = () => loadUsers();
 $('saveusers').onclick = async () => {
   const list = userRows.map(r => r.get());
   if (list.some(u => u.chat_id === null || !Number.isInteger(u.chat_id))) return msg('Mỗi người cần một Chat ID là số nguyên.', false);
-  try { msg(await api('/api/users', 'POST', JSON.stringify(list)), true); loadUsers(); }
+  try {
+    const t = await api('/api/users', 'POST', JSON.stringify(list));
+    await load('/api/config'); // refresh the form/raw copies so none of them keeps the old list
+    loadUsers(); msg(t, true);
+  }
   catch (e) { msg('Không lưu được: ' + e.message, false); }
 };
 
@@ -268,7 +272,10 @@ $('t-users').onclick = () => setMode('users');
 $('save').onclick = async () => {
   let obj;
   try { obj = current(); } catch (e) { return msg('Dữ liệu sai: ' + e.message, false); }
-  try { msg(await api('/api/config', 'POST', JSON.stringify(obj)), true); await load('/api/config'); }
+  // The people list belongs to the "Người dùng" tab. The form only holds the copy from when the
+  // page was loaded, so sending it would put an older list back over a newer save.
+  if (mode === 'form') { delete obj.users; delete obj.allowed_chat_ids; }
+  try { const t = await api('/api/config', 'POST', JSON.stringify(obj)); await load('/api/config'); msg(t, true); }
   catch (e) { msg('Không lưu được: ' + e.message, false); }
 };
 $('reload').onclick = () => { if (confirm('Bỏ các thay đổi chưa lưu và nạp lại từ file?')) load('/api/config'); };

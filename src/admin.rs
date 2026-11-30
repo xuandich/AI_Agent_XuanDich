@@ -374,6 +374,15 @@ fn save(path: &str, body: &[u8]) -> Result<(), String> {
     let old_raw = std::fs::read_to_string(path).map_err(|e| format!("đọc {path}: {e}"))?;
     if let Ok(old) = serde_json::from_str::<Value>(&old_raw) {
         unmask(&mut new, &old);
+        // The people list has its own tab and its own save button. A save that does not mention
+        // it (the form view) must keep what is on disk, so it can never put back an older copy.
+        for key in ["users", "allowed_chat_ids"] {
+            if new.get(key).is_none() {
+                if let (Some(obj), Some(keep)) = (new.as_object_mut(), old.get(key)) {
+                    obj.insert(key.to_string(), keep.clone());
+                }
+            }
+        }
     }
     if contains_mask(&new) {
         return Err(format!(
@@ -895,5 +904,39 @@ mod tests {
         let none = spawn(&["192.0.2.123:1"], ctx("spawn2")).unwrap();
         assert!(none.bound.is_empty() && none.pending.len() == 1);
         assert!(spawn(&[], ctx("spawn3")).is_err());
+    }
+
+    #[test]
+    fn saving_the_form_never_puts_back_an_older_people_list() {
+        let c = ctx("keepusers");
+        let h = hdr(Some("hunter2hunter2"), true);
+        // 1. the people tab saves a new list
+        let users = r#"[{"chat_id":10,"name":"An","monthly_quota":0}]"#;
+        assert_eq!(
+            route(&c, "POST", "/api/users", &h, users.as_bytes()).status,
+            200
+        );
+        // 2. the form (loaded earlier) saves the rest of the config without a `users` key
+        let mut cfg: serde_json::Value =
+            serde_json::from_str(&route(&c, "GET", "/api/config", &h, b"").body).unwrap();
+        cfg.as_object_mut().unwrap().remove("users");
+        cfg.as_object_mut().unwrap().remove("allowed_chat_ids");
+        cfg["monthly_quota"] = serde_json::json!(123);
+        let r = route(&c, "POST", "/api/config", &h, cfg.to_string().as_bytes());
+        assert_eq!(r.status, 200, "{}", r.body);
+        let saved = Config::parse(&std::fs::read_to_string(&c.path).unwrap()).unwrap();
+        assert_eq!(saved.monthly_quota, 123, "the form change is saved");
+        assert_eq!(
+            saved.allowed_ids(),
+            vec![10],
+            "the people list is untouched"
+        );
+        assert_eq!(saved.users[0].monthly_quota, Some(0));
+        // the raw JSON view may still change the list on purpose
+        cfg["users"] = serde_json::json!([{"chat_id":11,"name":"Bình"}]);
+        let r = route(&c, "POST", "/api/config", &h, cfg.to_string().as_bytes());
+        assert_eq!(r.status, 200, "{}", r.body);
+        let saved = Config::parse(&std::fs::read_to_string(&c.path).unwrap()).unwrap();
+        assert_eq!(saved.users[0].chat_id, 11);
     }
 }
