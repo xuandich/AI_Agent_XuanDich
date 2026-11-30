@@ -48,7 +48,7 @@
 <div id="v-users" hidden>
   <div class="bar"><button class="main" id="saveusers">Lưu người dùng</button>
   <button id="adduser">+ Thêm người</button><button id="reloadusers">Nạp lại</button></div>
-  <small id="udef"></small><br><small id="bal"></small>
+  <small id="udef"></small><br><small id="bal"></small><br><small id="utotal"></small>
   <div id="ulist"></div>
   <small>Ô để trống = dùng mặc định chung. Ô có số = giới hạn theo số đó; nhập 0 = không giới hạn (cả ba ô: Câu, Tìm kiếm, Token). “Tắt” chặn người đó nhưng giữ dữ liệu.
   Lưu chỉ ghi file (cần Khởi động lại để áp dụng). Các nút Xoá có hiệu lực ngay và không hoàn tác được; bộ đếm tháng được giữ nguyên.</small>
@@ -139,6 +139,7 @@ function setMode(m) {
 const fmt = n => Number(n).toLocaleString('vi-VN');
 let userRows = [];     // {el, get}
 
+function usd(x) { return x === 0 ? '$0' : x < 0.01 ? '$' + x.toFixed(4) : '$' + x.toFixed(3); }
 function numField(label, value, placeholder, step) {
   const l = document.createElement('label'); l.className = 'row';
   const sp = document.createElement('span'); sp.textContent = label; l.appendChild(sp);
@@ -182,6 +183,14 @@ function userCard(u, defs) {
     + Object.entries(st.model_tokens || {}).map(([m, t]) => ' · ' + m + ' ' + fmt(t.input) + '/' + fmt(t.output)).join('')
     + (tiers ? ' · ' + tiers : '') + ' | đang nhớ: ' + (st.messages || 0) + ' tin, ' + (st.topics || 0) + ' chủ đề, ' + (st.facts || 0) + ' facts';
   fs.appendChild(info);
+  const prov = Object.entries(st.providers || {});
+  if (prov.length) {
+    const cost = document.createElement('div'); cost.className = 'row';
+    cost.textContent = 'Chi phí ước tính: ' + prov.map(([n, p]) => n + ' ' + usd(p.cost_usd) + ' (' + fmt(p.input) + ' vào + ' + fmt(p.output) + ' ra)').join(' · ')
+      + ' | tổng ' + usd(st.cost_usd || 0)
+      + (Object.keys(st.model_costs || {}).length ? ' | theo model: ' + Object.entries(st.model_costs).map(([m, c]) => m + ' ' + usd(c)).join(', ') : '');
+    fs.appendChild(cost);
+  }
   const bar = document.createElement('div'); bar.className = 'bar';
   const uid = () => id();
   const wipe = (kind, what) => async () => {
@@ -208,6 +217,9 @@ async function loadUsers() {
       + (d.defaults.search_limit == null ? 'chưa bật' : (d.defaults.search_limit || 'không giới hạn') + '/tháng') + '. Giới hạn đang áp dụng là của lần khởi động gần nhất.';
     for (const u of d.users) { const c = userCard(u, d.defaults); userRows.push(c); box.appendChild(c.el); }
     window._udefs = d.defaults;
+    const tot = {}; let all = 0;
+    for (const u of d.users) for (const [n, p] of Object.entries((u.stats || {}).providers || {})) { tot[n] = (tot[n] || 0) + p.cost_usd; all += p.cost_usd; }
+    $('utotal').textContent = Object.keys(tot).length ? 'Tổng chi phí ước tính tháng này (mọi người): ' + Object.entries(tot).map(([n, c]) => n + ' ' + usd(c)).join(' · ') + ' | cộng ' + usd(all) : '';
     clearMsg();
     api('/api/balance').then(t => { $('bal').textContent = t; }).catch(e => { $('bal').textContent = 'Số dư nhà cung cấp: ' + e.message; });
   } catch (e) { msg('Lỗi: ' + e.message, false); }

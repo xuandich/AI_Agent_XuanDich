@@ -175,6 +175,17 @@ fn cap_of(n: u32) -> Option<u32> {
     (n != 0).then_some(n)
 }
 
+/// Dollars for display: tiny amounts keep four decimals so $0.0001 does not read as zero.
+fn usd(x: f64) -> String {
+    if x == 0.0 {
+        "$0".to_string()
+    } else if x < 0.01 {
+        format!("${x:.4}")
+    } else {
+        format!("${x:.3}")
+    }
+}
+
 /// Dollar view for `usage_text`: the price table and this person's cap.
 #[derive(Clone, Copy)]
 struct Money<'a> {
@@ -220,8 +231,8 @@ fn usage_text(
     }
     let cost = data.cost_usd(money.pricing);
     match money.budget {
-        Some(b) => s.push_str(&format!("\nChi phí ước tính: ${cost:.3}/${b:.2}")),
-        None if cost > 0.0 => s.push_str(&format!("\nChi phí ước tính: ${cost:.3}")),
+        Some(b) => s.push_str(&format!("\nChi phí ước tính: {}/${b:.2}", usd(cost))),
+        None if cost > 0.0 => s.push_str(&format!("\nChi phí ước tính: {}", usd(cost))),
         None => {}
     }
     if data.model_tokens.len() > 1 || (cost > 0.0 && !data.model_tokens.is_empty()) {
@@ -795,15 +806,72 @@ fn start_admin(app: &Arc<App>, config_path: &str) {
     }
 }
 
+/// Which provider a model name belongs to: from the tiers and web search that use it, else a
+/// guess from the name.
+fn provider_of(cfg: &Config, model: &str) -> String {
+    let from_cfg = cfg
+        .tiers
+        .values()
+        .find(|t| t.model == model)
+        .map(|t| t.provider.clone())
+        .or_else(|| {
+            cfg.web_search
+                .as_ref()
+                .filter(|w| w.model == model)
+                .map(|w| w.provider.clone())
+        });
+    from_cfg.unwrap_or_else(|| {
+        if model.starts_with("claude") {
+            "claude"
+        } else if model.starts_with("deepseek") {
+            "deepseek"
+        } else if model.starts_with("@cf") {
+            "cloudflare"
+        } else {
+            "khác"
+        }
+        .to_string()
+    })
+}
+
+/// Tokens and estimated dollars per provider and per model, for the admin page.
+fn cost_split(cfg: &Config, d: &UserData) -> serde_json::Value {
+    let mut providers: std::collections::BTreeMap<String, (u64, u64, f64)> = Default::default();
+    let mut models = serde_json::Map::new();
+    for (m, t) in &d.model_tokens {
+        let cost = cfg
+            .pricing
+            .get(m)
+            .map_or(0.0, |p| p.cost(t.input, t.output));
+        let e = providers.entry(provider_of(cfg, m)).or_default();
+        e.0 += t.input;
+        e.1 += t.output;
+        e.2 += cost;
+        models.insert(m.clone(), serde_json::json!(cost));
+    }
+    let providers: serde_json::Map<String, serde_json::Value> = providers
+        .into_iter()
+        .map(|(k, (i, o, c))| {
+            (
+                k,
+                serde_json::json!({"input": i, "output": o, "cost_usd": c}),
+            )
+        })
+        .collect();
+    serde_json::json!({"providers": providers, "model_costs": models})
+}
+
 /// Counters and memory sizes for the admin page (read-only; the month is rolled in memory
 /// only, so a stale month shows zeros instead of last month's numbers).
 fn user_stats(app: &App, chat_id: i64) -> serde_json::Value {
     let mut d = app.store.load(chat_id);
     d.roll_month(app.cfg.timezone_offset_hours);
+    let split = cost_split(&app.cfg, &d);
     serde_json::json!({
         "month": d.month, "used": d.used, "search_used": d.search_used,
         "tokens_in": d.tokens_in, "tokens_out": d.tokens_out, "model_tokens": d.model_tokens,
         "cost_usd": d.cost_usd(&app.cfg.pricing), "tier_counts": d.tier_counts,
+        "providers": split["providers"], "model_costs": split["model_costs"],
         "facts": d.facts.len(), "messages": d.messages.len(), "topics": d.topics.len(),
     })
 }
@@ -1317,6 +1385,44 @@ mod tests {
         assert_eq!(d.tokens_total(), 19_600_000);
         d.roll_month(0);
         assert!(d.model_tokens.is_empty() && d.cost_usd(&prices()) == 0.0);
+    }
+
+    #[test]
+    fn cost_is_split_by_provider_and_model() {
+        let cfg = Config::parse(
+            r#"{"telegram_token":"t","allowed_chat_ids":[1],
+            "pricing":{"claude-haiku-5-5":{"input":1,"output":5},"deepseek-chat":{"input":0.5,"output":2}},
+            "providers":{"cf":{"kind":"openai","base_url":"https://cf.example","api_key":"k"},
+              "ds":{"kind":"openai","base_url":"https://ds.example","api_key":"k"},
+              "claude":{"kind":"anthropic","base_url":"https://an.example","api_key":"k"}},
+            "tiers":{"classify":{"provider":"cf","model":"@cf/free"},"casual":{"provider":"cf","model":"@cf/free"},
+              "social":{"provider":"claude","model":"claude-haiku-5-5"},
+              "technical":{"provider":"ds","model":"deepseek-chat"},
+              "research":{"provider":"claude","model":"claude-haiku-5-5"}}}"#,
+        )
+        .unwrap();
+        let mut d = UserData::default();
+        d.add_tokens("claude-haiku-5-5", 1_000_000, 100_000); // 1 + 0.5
+        d.add_tokens("deepseek-chat", 2_000_000, 0); // 1.0
+        d.add_tokens("@cf/free", 5_000, 5_000); // free
+        d.add_tokens("claude-mystery", 10, 10); // unknown name: guessed as claude, no price
+        let v = cost_split(&cfg, &d);
+        let c = |p: &str| v["providers"][p]["cost_usd"].as_f64().unwrap();
+        assert!((c("claude") - 1.5).abs() < 1e-9);
+        assert!((c("ds") - 1.0).abs() < 1e-9); // named as in the config
+        assert_eq!(c("cf"), 0.0);
+        assert_eq!(v["providers"]["claude"]["input"], 1_000_010);
+        assert!((v["model_costs"]["deepseek-chat"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn small_amounts_are_not_shown_as_zero_and_empty_is_not_negative() {
+        assert_eq!(usd(0.0000857), "$0.0001");
+        assert_eq!(usd(0.0), "$0");
+        assert_eq!(usd(4.5), "$4.500");
+        let d = UserData::default();
+        let c = d.cost_usd(&prices());
+        assert!(c == 0.0 && c.is_sign_positive(), "{c}");
     }
 
     #[test]

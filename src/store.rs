@@ -393,7 +393,8 @@ impl UserData {
         self.model_tokens
             .iter()
             .filter_map(|(m, t)| pricing.get(m).map(|p| p.cost(t.input, t.output)))
-            .sum()
+            .sum::<f64>()
+            + 0.0 // an empty sum is -0.0, which would print as "-0.000"
     }
 
     pub fn tokens_total(&self) -> u64 {
