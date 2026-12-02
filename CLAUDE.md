@@ -8,7 +8,7 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 - Không bao giờ đưa khóa/token vào commit, log hay câu trả lời. `config.json` chứa khóa thật, bị `.gitignore`, chmod 600. Chỉ `config.example.json` (placeholder) được commit. Quét khóa trước mỗi commit.
 - Chỉ deploy khi chủ dự án bảo. Khi đã bảo "deploy" thì làm luôn (commit rồi deploy), không hỏi lại IP hay xin xác nhận. Giữ chốt an toàn của `deploy.sh`: không tự dùng `FORCE=1` khi config router đã bị sửa khác lần trước, mà báo lại.
 - Router có 2 IP: LAN `192.168.2.1`, ZeroTier `192.168.191.2` (trang admin cổng 8088 nghe cả hai). Deploy: `deploy/deploy.sh root@192.168.2.1`, thử ZeroTier nếu LAN không tới được.
-- Claude (Anthropic) chỉ là provider **để sẵn, đang tắt** (`enabled: false`). Hiện dùng DeepSeek + Cloudflare.
+- Config thật (dev và router, tính đến 2026-12-02): Claude **đang bật** và trả lời cho mọi tier (`casual`, `social`, `technical` → `claude-haiku-5-5`, `research` → `claude-sonnet-5-5`, effort medium). Phân loại chạy Groq, backup Cloudflare rồi Claude. DeepSeek và Cloudflare vẫn khai báo trong providers nhưng không tier trả lời nào dùng. `config.example.json` vẫn là cấu hình mẫu cũ (DeepSeek + Cloudflare, Claude tắt), nên không phản ánh máy thật.
 - Báo cáo trung thực: cái gì đã kiểm chứng, cái gì chưa (ví dụ chưa thử trên router thật, chưa thử CI trên GitHub).
 
 ## Phần cứng và ràng buộc
@@ -18,11 +18,10 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 
 ## Kiến trúc
 - Telegram long-poll, whitelist `allowed_chat_ids`, mỗi người một worker thread (tin của một người xử lý theo thứ tự). Offset lưu ra file (giao tối đa một lần).
-- Mỗi câu hỏi qua **một lượt phân loại** (Cloudflare, miễn phí) trả 4 từ: `LABEL TOPIC CODE SEARCH`, ví dụ `technical 3 nocode nosearch`. Rồi chọn model theo tier trong `config.json`:
+- Mỗi câu hỏi qua **một lượt phân loại** (Groq, miễn phí) trả 4 từ: `LABEL TOPIC CODE SEARCH`, ví dụ `technical 3 nocode nosearch`. Rồi chọn model theo tier trong `config.json`:
   - `classify` → Groq `openai/gpt-oss-20b`; lỗi thì thử lần lượt `classify_backup` (Cloudflare), `classify_backup2` (Claude Haiku, effort low), cuối cùng rơi về `social`. Groq free chỉ 8000 token/phút cho cả tổ chức (~10 lượt phân loại/phút) nên có thể 429, khi đó sang backup.
-  - `casual` → Cloudflare `@cf/openai/gpt-oss-20b`
-  - `social`, `technical` → DeepSeek `deepseek-chat`
-  - `research` → DeepSeek `deepseek-reasoner`
+  - Thực tế đang chạy: `casual`, `social`, `technical` → Claude `claude-haiku-5-5` (effort medium); `research` → Claude `claude-sonnet-5-5` (effort medium, 8192 token).
+  - Cấu hình mẫu / thiết kế ban đầu (để tiết kiệm): `casual` → Cloudflare `@cf/openai/gpt-oss-20b`, `social`/`technical` → DeepSeek `deepseek-chat`, `research` → DeepSeek `deepseek-reasoner`. Muốn quay lại thì đổi `tiers` trong `config.json`.
   - Provider tắt thì tier rơi về `social`. `fallback_tier` (mặc định `casual`) để thử lại khi provider lỗi.
 - `casual` gồm chào hỏi, cảm ơn, xã giao ngắn và câu hỏi về chính bot. `casual` không tạo chủ đề và không bị tóm tắt.
 - **Quy tắc code:** không gửi code trừ khi người dùng yêu cầu rõ (tiết kiệm token). Ba lớp: nhãn `code/nocode` của bộ phân loại, câu lệnh hệ thống `NO_CODE_RULE/CODE_RULE`, và `strip_code_blocks` làm lưới an toàn.
@@ -81,7 +80,7 @@ Cross-compile ARM: `cargo-zigbuild` + Zig (venv `~/.local/zigenv`), target `armv
 - Kế hoạch phát triển: xem `PlanToDev/README.md`. Thứ tự đề nghị: ghi log quyết định (03) → bộ mẫu phân loại (01) → học từ phản hồi `/sai`, `/deep` (02) → đo → tự học thật (04).
 
 ## Bài học đã gặp (tránh lặp lại)
-- Test live đọc `config.json` của máy dev (hoặc `TEST_CONFIG`), model thật là model trong file đó. Dev từng trỏ cả `casual` và `social` về `claude-haiku-5-5`, nên kết quả không đại diện cho Cloudflare/DeepSeek trên router. Báo rõ điều này khi báo cáo test.
+- Test live đọc `config.json` của máy dev (hoặc `TEST_CONFIG`), model thật là model trong file đó. Config dev (và router, vì deploy chép sang) trỏ các tier trả lời về Claude, nên kết quả test không đại diện cho Cloudflare/DeepSeek theo cấu hình mẫu. Báo rõ model nào được dùng khi báo cáo test.
 - Config chỉ đọc lúc khởi động: đổi trên trang admin xong phải bấm Khởi động lại.
 - DeepSeek search tốn 8–13k token mỗi câu, ước lượng ban đầu 500–1500 là sai. Phải thêm ngày hôm nay vào prompt.
 - Bộ phân loại: định nghĩa `casual` từng quá hẹp nên câu "bạn là ai?" đi sang DeepSeek. Mỗi lần sửa `CLASSIFY_PROMPT` cần chạy lại `live_labels`.
