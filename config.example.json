@@ -40,6 +40,11 @@
       "base_url": "https://api.deepseek.com",
       "api_key": "DEEPSEEK_KEY"
     },
+    "groq": {
+      "kind": "openai",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "GROQ_KEY"
+    },
     "claude": {
       "kind": "anthropic",
       "base_url": "https://api.anthropic.com",
@@ -49,10 +54,14 @@
   },
   "tiers": {
     "classify": {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b"
+    },
+    "classify_backup": {
       "provider": "cloudflare",
       "model": "@cf/openai/gpt-oss-20b"
     },
-    "classify_backup": {
+    "classify_backup2": {
       "provider": "claude",
       "model": "claude-haiku-5-5",
       "effort": "low"

@@ -19,7 +19,8 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 ## Kiến trúc
 - Telegram long-poll, whitelist `allowed_chat_ids`, mỗi người một worker thread (tin của một người xử lý theo thứ tự). Offset lưu ra file (giao tối đa một lần).
 - Mỗi câu hỏi qua **một lượt phân loại** (Cloudflare, miễn phí) trả 4 từ: `LABEL TOPIC CODE SEARCH`, ví dụ `technical 3 nocode nosearch`. Rồi chọn model theo tier trong `config.json`:
-  - `classify`, `casual` → Cloudflare `@cf/openai/gpt-oss-20b`
+  - `classify` → Groq `openai/gpt-oss-20b`; lỗi thì thử lần lượt `classify_backup` (Cloudflare), `classify_backup2` (Claude Haiku, effort low), cuối cùng rơi về `social`. Groq free chỉ 8000 token/phút cho cả tổ chức (~10 lượt phân loại/phút) nên có thể 429, khi đó sang backup.
+  - `casual` → Cloudflare `@cf/openai/gpt-oss-20b`
   - `social`, `technical` → DeepSeek `deepseek-chat`
   - `research` → DeepSeek `deepseek-reasoner`
   - Provider tắt thì tier rơi về `social`. `fallback_tier` (mặc định `casual`) để thử lại khi provider lỗi.

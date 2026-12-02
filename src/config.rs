@@ -376,18 +376,23 @@ impl Config {
         Some((p, ws.model.as_str(), ws.monthly_limit))
     }
 
-    /// Backup classifier (optional tier `classify_backup`, e.g. Claude Haiku with effort low),
-    /// used when the main classify call fails (e.g. the free Cloudflare quota ran out).
-    /// None if the tier is absent or its provider is disabled.
-    pub fn classify_backup(&self) -> Option<(&Provider, &str, Option<&str>, u32)> {
-        let t = self.tiers.get("classify_backup")?;
-        let p = self.providers.get(&t.provider).filter(|p| p.enabled)?;
-        Some((
-            p,
-            t.model.as_str(),
-            t.effort.as_deref(),
-            self.max_tokens("classify_backup"),
-        ))
+    /// Backup classifiers, tried in order when the main classify call fails (e.g. the free
+    /// Cloudflare quota ran out): tiers `classify_backup`, `classify_backup2`, `classify_backup3`.
+    /// Tiers that are absent or whose provider is disabled are skipped.
+    pub fn classify_backups(&self) -> Vec<(&Provider, &str, Option<&str>, u32)> {
+        ["classify_backup", "classify_backup2", "classify_backup3"]
+            .iter()
+            .filter_map(|name| {
+                let t = self.tiers.get(*name)?;
+                let p = self.providers.get(&t.provider).filter(|p| p.enabled)?;
+                Some((
+                    p,
+                    t.model.as_str(),
+                    t.effort.as_deref(),
+                    self.max_tokens(name),
+                ))
+            })
+            .collect()
     }
 
     /// The tier's thinking effort, if set.
@@ -400,7 +405,7 @@ impl Config {
     pub fn max_tokens(&self, tier: &str) -> u32 {
         self.tiers[tier].max_tokens.unwrap_or(match tier {
             "classify" | "casual" => 1024,
-            "classify_backup" => 2048,
+            "classify_backup" | "classify_backup2" | "classify_backup3" => 2048,
             "technical" => 4096,
             "research" => 8192,
             _ => 2048,

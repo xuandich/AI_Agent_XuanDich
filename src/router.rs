@@ -189,15 +189,12 @@ pub fn classify(
     let last = prior.map(|p| p.topic).filter(|t| valid.contains(t));
     let (p, model) = cfg.resolve("classify");
     let msgs = build_prompt(text, prior, topics);
-    let res = llm::chat(p, model, &msgs, cfg.max_tokens("classify")).or_else(|e| {
-        match cfg.classify_backup() {
-            Some((bp, bm, effort, max)) => {
-                eprintln!("classify lỗi ({e}), thử classify_backup {bm}");
-                llm::chat_usage(bp, bm, &msgs, max, effort).map(|(t, _)| t)
-            }
-            None => Err(e),
-        }
-    });
+    let mut res = llm::chat(p, model, &msgs, cfg.max_tokens("classify"));
+    for (bp, bm, effort, max) in cfg.classify_backups() {
+        let Err(e) = &res else { break };
+        eprintln!("classify lỗi ({e}), thử backup {bm}");
+        res = llm::chat_usage(bp, bm, &msgs, max, effort).map(|(t, _)| t);
+    }
     match res {
         Ok(r) => Classification {
             tier: parse_label(&r).into(),
