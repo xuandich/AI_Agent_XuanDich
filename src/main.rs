@@ -22,7 +22,9 @@ use telegram::Telegram;
 const SYSTEM_PROMPT: &str = "Bạn là trợ lý AI chạy trên router của người dùng, trả lời ngắn gọn, \
 rõ ràng, bằng ngôn ngữ người dùng đang dùng. Lịch sử trò chuyện bên dưới có thể gồm nhiều chủ đề: \
 chỉ dùng phần liên quan tới câu hỏi mới. Khi người dùng nhắc tới điều đã nói trước đó, hãy tìm trong \
-lịch sử; chỉ khi thật sự không thấy mới nói là không thấy, và không bịa.";
+lịch sử; chỉ khi thật sự không thấy mới nói là không thấy, và không bịa. Khi kể lại điều đã nhớ về \
+người dùng, chỉ nêu những mục thật sự thuộc chủ đề được hỏi; không ghép các mục không liên quan \
+thành một ý và không thêm chi tiết mà mục đó không nói.";
 
 /// Tone rule shared by all styles: plain speech, "tôi - bạn", no stock phrases.
 const TONE_BASE: &str = "Giọng điệu: nói chuyện tự nhiên như người thật, bằng tiếng Việt đời thường. \
@@ -1186,6 +1188,9 @@ Quy tắc:\n\
 rõ ràng). Yêu cầu, việc đang làm, số đo ở một thời điểm, kiến thức chung hay điều trợ lý giải thích \
 (ví dụ \"Telegram Desktop là ứng dụng chính thức\") KHÔNG phải sự thật về người dùng: đưa vào SUMMARY \
 nếu cần nhớ.\n\
+- Mỗi sự thật trong FACTS phải tự đủ nghĩa khi đứng riêng: nêu rõ chủ thể và đối tượng (ví dụ \"không còn \
+dùng phần mềm Wine để chạy app Windows trên Ubuntu\", không viết cộc \"không còn dùng Wine\"). Không \
+hiểu rõ thì không ghi.\n\
 - SUMMARY không lặp lại những gì đã có trong FACTS và không nhắc tới chủ đề khác.\n\
 - Bỏ: lời chào, nội dung giải thích chung chung của trợ lý, danh sách khả năng của trợ lý. \
 Không suy đoán sở thích hay ý định từ một câu hỏi đơn lẻ.";
@@ -1358,6 +1363,8 @@ Chỉ ra những dòng cần BỎ:\n\
 - mâu thuẫn với một dòng mới hơn (bỏ dòng cũ hơn)\n\
 - không phải sự thật về chính người dùng: kiến thức chung, điều trợ lý giải thích, mô tả sản phẩm\n\
 - chỉ đúng nhất thời: một số đo ở một thời điểm, việc vừa làm xong\n\
+- mơ hồ, không hiểu được khi đứng riêng (thiếu chủ thể hoặc đối tượng, ví dụ \"không còn dùng Wine\" \
+mà không nói Wine là gì)\n\
 KHÔNG bỏ: tên, ngày sinh, nghề nghiệp, thiết bị người dùng đang có, dự án dài hạn, sở thích, hoàn \
 cảnh gia đình. Nghi ngờ thì giữ.\n\n\
 Trả về đúng một dòng, không thêm gì khác:\n\
