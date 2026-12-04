@@ -654,13 +654,14 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     }
 
     let topics = data.topic_refs();
+    let hints = data.topic_hints();
     let prior = data.last_exchange().map(|(u, a)| router::Prior {
         tier: a.tier.clone(),
         user: u.content.clone(),
         assistant: a.content.clone(),
         topic: a.topic,
     });
-    let mut cls = router::classify(cfg, text, prior.as_ref(), &topics);
+    let mut cls = router::classify(cfg, text, prior.as_ref(), &hints);
     if let Some(t) = forced_tier {
         // /deep overrides only the tier; the topic and code decisions still apply
         cls.tier = t.to_string();
@@ -1343,10 +1344,8 @@ fn compact_with(data: &mut UserData, mut summarize: impl FnMut(&str) -> Result<S
 
 /// Uses the free classify-tier model.
 fn compact(cfg: &Config, data: &mut UserData) {
-    let (p, model) = cfg.resolve("classify");
-    let budget = cfg.max_tokens("classify").max(2048);
     compact_with(data, |prompt| {
-        llm::chat(p, model, &[Msg::new("user", prompt)], budget)
+        router::chat_with_backups(cfg, &[Msg::new("user", prompt)], 2048)
     });
 }
 

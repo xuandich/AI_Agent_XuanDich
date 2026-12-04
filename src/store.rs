@@ -21,6 +21,9 @@ const STORE_CHARS: usize = 4000;
 const WINDOW_CHARS: usize = 2000;
 /// Latest messages always sent as context, regardless of topic (3 exchanges).
 const RECENT_TAIL: usize = 6;
+/// Topics that get a summary hint in the classifier's list, and the hint's length.
+const HINTED_TOPICS: usize = 5;
+const HINT_CHARS: usize = 100;
 /// Stored as the assistant side of an exchange whose LLM call failed.
 pub const FAILED_REPLY: &str = "[không trả lời được do lỗi hệ thống]";
 /// Title of the topic that legacy (pre-topics) history is moved into.
@@ -207,6 +210,31 @@ impl UserData {
         let mut v: Vec<&Topic> = self.topics.iter().collect();
         v.sort_by_key(|t| std::cmp::Reverse(t.last_used));
         v.into_iter().map(|t| (t.id, t.title.clone())).collect()
+    }
+
+    /// Topic list for the classifier: id and title, plus the first line of the summary for the
+    /// few most recently used topics, so a message pointing back at an older topic can be found.
+    pub fn topic_hints(&self) -> Vec<(u32, String)> {
+        self.topic_refs()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (id, title))| {
+                let hint = self
+                    .topic(id)
+                    .filter(|_| rank < HINTED_TOPICS)
+                    .and_then(|t| {
+                        t.summary
+                            .lines()
+                            .map(|l| l.trim_start_matches(['-', ' ']).trim())
+                            .find(|l| !l.is_empty())
+                    })
+                    .map(|l| truncate_chars(l, HINT_CHARS));
+                match hint {
+                    Some(h) => (id, format!("{title} — {h}")),
+                    None => (id, title),
+                }
+            })
+            .collect()
     }
 
     pub fn touch_topic(&mut self, id: u32) {
@@ -1049,5 +1077,24 @@ mod tests {
         assert_eq!(d.topics.len(), 1);
         assert_eq!(d.topics[0].summary, "- cũ");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topic_hints_add_the_summary_head_to_recent_topics_only() {
+        let mut d = UserData::default();
+        let ids: Vec<u32> = (0..HINTED_TOPICS + 1)
+            .map(|i| d.topic_for_new(&format!("chủ đề{i} alpha{i} beta{i}")))
+            .collect();
+        for id in &ids {
+            d.set_topic_summary(*id, "- Người dùng cài Pale Moon\n- ý hai".into());
+            d.touch_topic(*id);
+        }
+        let hints = d.topic_hints();
+        assert_eq!(hints.len(), ids.len());
+        assert!(hints[0].1.ends_with("— Người dùng cài Pale Moon"));
+        assert!(
+            !hints.last().unwrap().1.contains('—'),
+            "oldest topic has no hint"
+        );
     }
 }

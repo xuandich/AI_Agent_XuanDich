@@ -15,6 +15,9 @@ TOPIC is the id number of the existing topic the new message belongs to, or `new
 A follow-up counts as part of its topic even when it is short and only says \"it\", \"that\", \
 \"the second one\" or asks to continue or explain more. If the new message continues the previous \
 exchange, answer that exchange's topic id.\n\
+A message that points back (\"again\", \"back to\", \"the part about …\", \"that thing\") belongs to \
+the listed topic it refers to, which may be older than the previous exchange. Use the hint after \
+each title to find it.\n\
 Answer `new` ONLY when the message is clearly about a different subject than every listed topic. \
 When in doubt between an existing topic and `new`, choose the existing topic. If no topics are \
 listed, answer `new`.\n\n\
@@ -35,7 +38,7 @@ Example replies: `technical 3 nocode nosearch`, `technical new code nosearch`, \
 /// How much of the previous exchange the classifier gets to see (chars per side).
 const PRIOR_CHARS: usize = 200;
 /// Topic titles are shortened to this many chars in the list shown to the classifier.
-const TOPIC_TITLE_CHARS: usize = 60;
+const TOPIC_TITLE_CHARS: usize = 170;
 
 /// The most recent user/assistant exchange, used only as classification context.
 pub struct Prior {
@@ -177,6 +180,20 @@ pub struct Classification {
     pub wants_search: bool,
 }
 
+/// A call on the `classify` tier; if it fails (e.g. a 429), the backups are tried in order.
+/// `min_tokens` raises the output budget for longer jobs such as memory compaction.
+pub fn chat_with_backups(cfg: &Config, msgs: &[Msg], min_tokens: u32) -> Result<String, String> {
+    let (p, model) = cfg.resolve("classify");
+    let budget = cfg.max_tokens("classify").max(min_tokens);
+    let mut res = llm::chat(p, model, msgs, budget);
+    for (bp, bm, effort, max) in cfg.classify_backups() {
+        let Err(e) = &res else { break };
+        eprintln!("classify lỗi ({e}), thử backup {bm}");
+        res = llm::chat_usage(bp, bm, msgs, max.max(min_tokens), effort).map(|(t, _)| t);
+    }
+    res
+}
+
 /// One cheap call decides the tier, the topic, and whether the user explicitly asked for code.
 /// `topics` is the user's current (id, title) list.
 pub fn classify(
@@ -187,14 +204,8 @@ pub fn classify(
 ) -> Classification {
     let valid: Vec<u32> = topics.iter().map(|t| t.0).collect();
     let last = prior.map(|p| p.topic).filter(|t| valid.contains(t));
-    let (p, model) = cfg.resolve("classify");
     let msgs = build_prompt(text, prior, topics);
-    let mut res = llm::chat(p, model, &msgs, cfg.max_tokens("classify"));
-    for (bp, bm, effort, max) in cfg.classify_backups() {
-        let Err(e) = &res else { break };
-        eprintln!("classify lỗi ({e}), thử backup {bm}");
-        res = llm::chat_usage(bp, bm, &msgs, max, effort).map(|(t, _)| t);
-    }
+    let res = chat_with_backups(cfg, &msgs, 0);
     match res {
         Ok(r) => Classification {
             tier: parse_label(&r).into(),
@@ -428,5 +439,30 @@ mod tests {
             }
         }
         println!("sai: {bad}/{}", cases.len());
+        // a message pointing back at an older topic must pick that topic, not the latest one
+        let topics = vec![
+            (
+                44,
+                "đánh giá Router Cisco 2801 — Cisco 2801 là router đời cũ".to_string(),
+            ),
+            (
+                41,
+                "Ubuntu NPAPI Browser Support — Người dùng cài Pale Moon để chạy plugin NPAPI"
+                    .to_string(),
+            ),
+        ];
+        let prior = Prior {
+            tier: "technical".into(),
+            user: "vậy có nên dùng không?".into(),
+            assistant: "Tùy bạn dùng để làm gì, học CCNA thì nên.".into(),
+            topic: 44,
+        };
+        let c = classify(
+            &cfg,
+            "tư vấn lại cho tôi phần trình duyệt và plugin",
+            Some(&prior),
+            &topics,
+        );
+        println!("quay lại chủ đề cũ -> {:?} (muốn Existing(41))", c.topic);
     }
 }
