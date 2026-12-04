@@ -11,6 +11,22 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 - Config thật (dev và router, tính đến 2026-12-02): Claude **đang bật** và trả lời cho mọi tier (`casual`, `social`, `technical` → `claude-haiku-5-5`, `research` → `claude-sonnet-5-5`, effort medium). Phân loại chạy Groq, backup Cloudflare rồi Claude. DeepSeek và Cloudflare vẫn khai báo trong providers nhưng không tier trả lời nào dùng. `config.example.json` vẫn là cấu hình mẫu cũ (DeepSeek + Cloudflare, Claude tắt), nên không phản ánh máy thật.
 - Báo cáo trung thực: cái gì đã kiểm chứng, cái gì chưa (ví dụ chưa thử trên router thật, chưa thử CI trên GitHub).
 
+## Quy tắc viết code
+Chung:
+- Đọc hết file này trước khi viết code. Không tự ý đổi cấu trúc thư mục hiện có; chỉ sửa đúng những file liên quan đến việc được giao.
+- Nếu thay đổi lớn hơn vài file hoặc phải thêm thư viện mới, hỏi lại trước khi làm.
+- Không để code bị comment out, không để TODO trong code đã giao. Mỗi hàm làm một việc, dài không quá khoảng 40 dòng.
+- Liệt kê các việc cần làm trước khi tiến hành.
+
+Rust:
+- Code định dạng bằng `cargo fmt`, không có cảnh báo từ `cargo clippy -- -D warnings`.
+- Trong code thư viện, không dùng `unwrap()` hay `expect()` để xử lý lỗi thường gặp; trả về `Result` với kiểu lỗi rõ ràng.
+- Kiểu dùng CamelCase, hàm và biến dùng snake_case, tuân theo Rust API Guidelines.
+- Sau mỗi lần sửa, chạy `cargo fmt`, `cargo clippy` và `cargo test`.
+
+Báo kết quả:
+- Nói rõ đã chạy những lệnh nào và kết quả ra sao. Lệnh nào không chạy được thì nói thẳng, không ghi là đã kiểm tra.
+
 ## Phần cứng và ràng buộc
 - Flash trống chỉ ~15 MB, RAM trống ~400 MB. Dữ liệu chạy trong RAM (`/tmp/ai-bot`), mất khi reboot, nên có sao lưu lên Cloudflare KV.
 - Binary release ~1.5 MB (opt-level z, LTO, panic=abort, strip).
@@ -38,9 +54,9 @@ Bot chat AI viết bằng Rust, chạy trên router Linksys WRT1200AC (OpenWrt, 
 - `admin.listen` là một chuỗi `IP:cổng` hoặc một danh sách (nhiều địa chỉ LAN của router; địa chỉ chưa bind được, ví dụ giao diện ZeroTier lên sau bot, được thử lại mỗi 15 giây). Trên Ubuntu phải là `127.0.0.1:…` (IP của router không bind được). `config.json.*` nằm trong `.gitignore` vì backup chứa khóa.
 
 ## Bộ nhớ (src/store.rs)
-- Tách theo **chủ đề**: tối đa 16 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~200 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 60 "facts" về người dùng. Cửa sổ ngữ cảnh 4/6/10 tin theo tier, thêm lượt trao đổi cuối làm lưới an toàn.
+- Tách theo **chủ đề**: tối đa 16 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~300 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 60 "facts" về người dùng. Cửa sổ ngữ cảnh 6/10/14 tin theo tier, thêm 6 tin gần nhất bất kể chủ đề làm lưới an toàn (`RECENT_TAIL`).
 - Chống chủ đề trùng: bộ phân loại thấy danh sách chủ đề hiện có; `titles_similar` (≥2 từ khoá chung và ≥60%) gộp tiêu đề na ná.
-- Nén bộ nhớ khi có 20 tin: giữ 10 tin gần nhất, mỗi chủ đề một lượt gọi LLM. Chủ đề lỗi giữ nguyên tin và lùi lại bằng `compact_retry_at`. Lệnh lỗi được đánh dấu `failed`, không bao giờ đem đi tóm tắt.
+- Nén bộ nhớ khi có 28 tin: giữ 16 tin gần nhất, mỗi chủ đề một lượt gọi LLM. Chủ đề lỗi giữ nguyên tin và lùi lại bằng `compact_retry_at`. Lệnh lỗi được đánh dấu `failed`, không bao giờ đem đi tóm tắt.
 - Sao lưu: file JSON cục bộ + Cloudflare KV key `user_<chat_id>`, gom lại (`backup_interval_secs`=60), đẩy ngay khi nhận SIGTERM (`term_timeout 15` trong procd). **Quy tắc đồng bộ:** chưa đọc được KV thì không bao giờ ghi lên KV (`SyncGate` trong `backup.rs`). Khởi động: người có file local được coi là đã đồng bộ; người chưa có file thì khôi phục từ KV (thử 6 lần × 10 giây). Người nào vẫn chưa đọc được KV thì bị chặn: không đẩy KV (kể cả khi tắt), không xử lý tin (trả "bộ nhớ đang đồng bộ"), không cho xoá từ trang admin, và được thử lại ở tin nhắn kế tiếp. `/help` vẫn trả lời. Lý do: sau reboot router mạng lên chậm, bot từng chạy với dữ liệu rỗng rồi ghi đè bản sao lưu tốt trên KV.
 
 ## Cấu trúc thư mục

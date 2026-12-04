@@ -1166,11 +1166,14 @@ Hội thoại mới thuộc chủ đề này:\n{TRANSCRIPT}\n\
 Trả về đúng ba phần theo định dạng sau, không thêm gì khác:\n\n\
 FACTS:\n\
 - chỉ các sự thật MỚI về người dùng, chưa có ở danh sách trên (tên, nghề nghiệp, thiết bị, sở thích \
-đã nói rõ), mỗi dòng một sự thật. Nếu không có sự thật mới, viết: (không có)\n\
+đã nói rõ), mỗi dòng một sự thật. Chỉ ghi khi người dùng NÓI RÕ; không suy diễn từ câu trả lời cộc \
+lốc (ví dụ chỉ trả lời \"38\" thì chưa biết là tuổi của ai). Nếu không có sự thật mới, viết: (không có)\n\
 SUMMARY:\n\
 - tóm tắt cập nhật của CHỦ ĐỀ NÀY: các chủ đề con, dự án, quyết định đã chốt, việc còn dang dở; \
-tối đa 200 từ, gạch đầu dòng ngắn. Giữ nguyên các mục cũ còn đúng. Nếu chưa có gì đáng nhớ, viết: \
-(chưa có)\n\
+tối đa 300 từ, gạch đầu dòng ngắn. GIỮ NGUYÊN các con số, tên, ngày tháng, lựa chọn người dùng đã \
+nói, và ghi rõ ai nói gì (người dùng hay trợ lý). Ghi riêng các câu hỏi trợ lý đang chờ người dùng \
+trả lời. Giữ nguyên các mục cũ còn đúng; nếu người dùng đính chính thì sửa mục cũ. Nếu chưa có gì \
+đáng nhớ, viết: (chưa có)\n\
 TITLE:\n\
 tên ngắn gọn của chủ đề (tối đa 6 từ), đặt theo điều thực sự đang bàn, không chép nguyên câu hỏi đầu \
 tiên\n\n\

@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Messages kept verbatim after a compaction.
-pub const KEEP_RECENT: usize = 10;
+pub const KEEP_RECENT: usize = 16;
 /// Compaction starts once this many messages are stored.
-pub const COMPACT_EVERY: usize = 20;
+pub const COMPACT_EVERY: usize = 28;
 /// Hard cap: if compaction keeps failing, the oldest messages are dropped instead of growing forever.
 pub const MAX_MESSAGES: usize = 60;
 pub const MAX_FACTS: usize = 60;
@@ -19,6 +19,8 @@ const TITLE_CHARS: usize = 60;
 const STORE_CHARS: usize = 4000;
 /// Longest message re-sent to the LLM as conversation context (chars).
 const WINDOW_CHARS: usize = 2000;
+/// Latest messages always sent as context, regardless of topic (3 exchanges).
+const RECENT_TAIL: usize = 6;
 /// Stored as the assistant side of an exchange whose LLM call failed.
 pub const FAILED_REPLY: &str = "[không trả lời được do lỗi hệ thống]";
 /// Title of the topic that legacy (pre-topics) history is moved into.
@@ -28,9 +30,9 @@ pub const LEGACY_TOPIC_TITLE: &str = "Hội thoại trước đây";
 /// small talk.
 pub fn window_for(tier: &str) -> usize {
     match tier {
-        "technical" | "research" => 10,
-        "social" => 6,
-        _ => 4,
+        "technical" | "research" => 14,
+        "social" => 10,
+        _ => 6,
     }
 }
 
@@ -325,14 +327,11 @@ impl UserData {
             .collect();
         let skip = idx.len().saturating_sub(n);
         idx.drain(..skip);
-        if len >= 2
-            && self.messages[len - 2].role == "user"
-            && self.messages[len - 1].role == "assistant"
-        {
-            for i in [len - 2, len - 1] {
-                if !idx.contains(&i) {
-                    idx.push(i);
-                }
+        // Safety net: the topic label comes from a small model and can be wrong, so the most
+        // recent messages always go in, whatever their topic.
+        for i in len.saturating_sub(RECENT_TAIL)..len {
+            if !idx.contains(&i) {
+                idx.push(i);
             }
         }
         idx.sort_unstable();
@@ -634,21 +633,30 @@ mod tests {
         let (d, a, _) = two_topics(4); // last exchange belongs to topic B
         let ctx = d.context(a, 4);
         let c = contents(&ctx);
-        // last 4 messages of A, then the last exchange (B) as the safety net
-        assert_eq!(c, vec!["a-q2", "a-a2", "a-q3", "a-a3", "b-q3", "b-a3"]);
+        // last 4 messages of A, plus the 6 most recent messages of any topic
+        assert_eq!(
+            c,
+            vec!["a-q2", "a-a2", "b-q2", "b-a2", "a-q3", "a-a3", "b-q3", "b-a3"]
+        );
     }
 
     #[test]
-    fn context_for_a_new_topic_is_only_the_safety_net_exchange() {
+    fn context_for_a_new_topic_is_only_the_recent_tail() {
         let (d, _, _) = two_topics(3);
         let new_id = 99;
-        assert_eq!(contents(&d.context(new_id, 10)), vec!["b-q2", "b-a2"]);
+        assert_eq!(
+            contents(&d.context(new_id, 10)),
+            vec!["b-q1", "b-a1", "a-q2", "a-a2", "b-q2", "b-a2"]
+        );
     }
 
     #[test]
     fn context_does_not_duplicate_when_last_exchange_is_in_the_topic() {
         let (d, _, b) = two_topics(3);
-        assert_eq!(contents(&d.context(b, 2)), vec!["b-q2", "b-a2"]);
+        assert_eq!(
+            contents(&d.context(b, 2)),
+            vec!["b-q1", "b-a1", "a-q2", "a-a2", "b-q2", "b-a2"]
+        );
     }
 
     #[test]
