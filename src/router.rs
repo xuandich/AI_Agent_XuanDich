@@ -169,6 +169,18 @@ fn parse_search(reply: &str) -> bool {
         .any(|w| w == "search")
 }
 
+/// Memory jobs (compaction, fact cleanup) are rare and worth a better model: the `memory` tier
+/// first when it is configured, then the classify chain if that call fails.
+pub fn chat_for_memory(cfg: &Config, msgs: &[Msg], min_tokens: u32) -> Result<String, String> {
+    if let Some((p, model, effort, max)) = cfg.memory_tier() {
+        match llm::chat_usage(p, model, msgs, max.max(min_tokens), effort) {
+            Ok((text, _)) => return Ok(text),
+            Err(e) => eprintln!("memory lỗi ({e}), thử chuỗi classify"),
+        }
+    }
+    chat_with_backups(cfg, msgs, min_tokens)
+}
+
 pub struct Classification {
     /// casual | social | technical | research
     pub tier: String,
@@ -464,5 +476,154 @@ mod tests {
             &topics,
         );
         println!("quay lại chủ đề cũ -> {:?} (muốn Existing(41))", c.topic);
+    }
+
+    // ----- fallback chains, against a throwaway local HTTP server -----
+
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Read one HTTP request completely (headers and body) so the reply is not cut off by a reset.
+    fn read_request(s: &mut TcpStream) {
+        let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
+        loop {
+            let n = s.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                return;
+            }
+        }
+    }
+
+    /// An OpenAI-style server that answers its requests, in order, with the given (status, text).
+    /// Returns its base URL and a counter of the requests it served.
+    fn mock_server(replies: Vec<(u16, &'static str)>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for (status, text) in replies {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                read_request(&mut s);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = format!(r#"{{"choices":[{{"message":{{"content":"{text}"}}}}]}}"#);
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        (url, hits)
+    }
+
+    fn chain_config(classify: &str, backup: &str, memory: Option<&str>) -> Config {
+        let memory_tier = memory.map_or(String::new(), |_| {
+            r#""memory":{"provider":"mem","model":"m"},"#.to_string()
+        });
+        let mem_url = memory.unwrap_or("http://unused.invalid");
+        let provider =
+            |url: &str| format!(r#"{{"kind":"openai","base_url":"{url}","api_key":"k"}}"#);
+        let raw = format!(
+            r#"{{"telegram_token":"t","allowed_chat_ids":[1],
+            "providers":{{"main":{},"bak":{},"mem":{}}},
+            "tiers":{{{memory_tier}
+              "classify":{{"provider":"main","model":"m"}},
+              "classify_backup":{{"provider":"bak","model":"m"}},
+              "casual":{{"provider":"main","model":"m"}},"social":{{"provider":"main","model":"m"}},
+              "technical":{{"provider":"main","model":"m"}},"research":{{"provider":"main","model":"m"}}}}}}"#,
+            provider(classify),
+            provider(backup),
+            provider(mem_url)
+        );
+        Config::parse(&raw).unwrap()
+    }
+
+    fn ask(cfg: &Config, memory: bool) -> Result<String, String> {
+        let msgs = [Msg::new("user", "hi")];
+        if memory {
+            chat_for_memory(cfg, &msgs, 0)
+        } else {
+            chat_with_backups(cfg, &msgs, 0)
+        }
+    }
+
+    #[test]
+    fn a_rate_limited_classify_call_falls_back_to_the_backup() {
+        let (main, main_hits) = mock_server(vec![(429, "slow down")]);
+        let (bak, bak_hits) = mock_server(vec![(200, "from backup")]);
+        let cfg = chain_config(&main, &bak, None);
+        assert_eq!(ask(&cfg, false).unwrap(), "from backup");
+        assert_eq!(
+            (
+                main_hits.load(Ordering::SeqCst),
+                bak_hits.load(Ordering::SeqCst)
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn when_every_classify_call_fails_the_error_is_returned() {
+        let (main, _) = mock_server(vec![(429, "x")]);
+        let (bak, _) = mock_server(vec![(500, "y")]);
+        let err = ask(&chain_config(&main, &bak, None), false).unwrap_err();
+        assert!(err.contains("500"), "last error wins: {err}");
+    }
+
+    #[test]
+    fn memory_jobs_use_the_memory_tier_first_and_leave_the_classify_chain_alone() {
+        let (main, main_hits) = mock_server(vec![(200, "from classify")]);
+        let (mem, mem_hits) = mock_server(vec![(200, "from memory")]);
+        let cfg = chain_config(&main, &main, Some(&mem));
+        assert_eq!(ask(&cfg, true).unwrap(), "from memory");
+        assert_eq!(
+            (
+                main_hits.load(Ordering::SeqCst),
+                mem_hits.load(Ordering::SeqCst)
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn a_failing_memory_tier_falls_back_to_the_classify_chain() {
+        let (main, main_hits) = mock_server(vec![(200, "from classify")]);
+        let (mem, mem_hits) = mock_server(vec![(500, "down")]);
+        let cfg = chain_config(&main, &main, Some(&mem));
+        assert_eq!(ask(&cfg, true).unwrap(), "from classify");
+        assert_eq!(
+            (
+                main_hits.load(Ordering::SeqCst),
+                mem_hits.load(Ordering::SeqCst)
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn without_a_memory_tier_memory_jobs_use_the_classify_chain() {
+        let (main, _) = mock_server(vec![(200, "from classify")]);
+        assert_eq!(
+            ask(&chain_config(&main, &main, None), true).unwrap(),
+            "from classify"
+        );
     }
 }

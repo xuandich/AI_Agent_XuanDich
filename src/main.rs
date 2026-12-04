@@ -1183,8 +1183,9 @@ tiên\n\n\
 Quy tắc:\n\
 - Viết bằng tiếng Việt.\n\
 - FACTS chỉ chứa thông tin ổn định, lâu dài do người dùng tự nói (tên, nghề nghiệp, thiết bị, sở thích \
-rõ ràng). Yêu cầu hay việc đang làm nhất thời (ví dụ \"muốn làm một trang web\") KHÔNG phải sự thật: \
-đưa nó vào SUMMARY.\n\
+rõ ràng). Yêu cầu, việc đang làm, số đo ở một thời điểm, kiến thức chung hay điều trợ lý giải thích \
+(ví dụ \"Telegram Desktop là ứng dụng chính thức\") KHÔNG phải sự thật về người dùng: đưa vào SUMMARY \
+nếu cần nhớ.\n\
 - SUMMARY không lặp lại những gì đã có trong FACTS và không nhắc tới chủ đề khác.\n\
 - Bỏ: lời chào, nội dung giải thích chung chung của trợ lý, danh sách khả năng của trợ lý. \
 Không suy đoán sở thích hay ý định từ một câu hỏi đơn lẻ.";
@@ -1344,11 +1345,99 @@ fn compact_with(data: &mut UserData, mut summarize: impl FnMut(&str) -> Result<S
     data.finish_compaction(&done);
 }
 
-/// Uses the free classify-tier model.
+/// Facts are cleaned up once there are at least this many, before a compaction adds more.
+const CLEANUP_FACTS_AT: usize = 30;
+/// A cleanup that wants to drop more than this share (percent) of the facts is not trusted.
+const MAX_REMOVED_PERCENT: usize = 70;
+
+const FACT_CLEANUP_PROMPT: &str =
+    "Bạn dọn danh sách sự thật đã nhớ về một người dùng của trợ lý chat. \
+Mỗi dòng có số thứ tự; số lớn hơn là sự thật mới hơn.\n\n{FACTS}\n\n\
+Chỉ ra những dòng cần BỎ:\n\
+- trùng ý với dòng khác (bỏ dòng cũ hơn hoặc kém đầy đủ hơn)\n\
+- mâu thuẫn với một dòng mới hơn (bỏ dòng cũ hơn)\n\
+- không phải sự thật về chính người dùng: kiến thức chung, điều trợ lý giải thích, mô tả sản phẩm\n\
+- chỉ đúng nhất thời: một số đo ở một thời điểm, việc vừa làm xong\n\
+KHÔNG bỏ: tên, ngày sinh, nghề nghiệp, thiết bị người dùng đang có, dự án dài hạn, sở thích, hoàn \
+cảnh gia đình. Nghi ngờ thì giữ.\n\n\
+Trả về đúng một dòng, không thêm gì khác:\n\
+REMOVE: các số thứ tự cách nhau bằng dấu phẩy (nếu không có gì cần bỏ, viết: (không có))";
+
+fn build_cleanup_prompt(facts: &[String]) -> String {
+    let list: Vec<String> = facts
+        .iter()
+        .enumerate()
+        .map(|(i, f)| format!("{}. {f}", i + 1))
+        .collect();
+    FACT_CLEANUP_PROMPT.replace("{FACTS}", &list.join("\n"))
+}
+
+/// Zero-based positions the model asked to remove from a list of `n` facts. Only the `REMOVE:`
+/// line (and number-only lines right after it) counts; numbers outside `1..=n` are ignored, and a
+/// reply without the header removes nothing.
+fn parse_cleanup(reply: &str, n: usize) -> Vec<usize> {
+    let mut lines = reply.lines();
+    let Some(first) = lines.find_map(|l| section_header(l, "remove:")) else {
+        return vec![];
+    };
+    let numeric_tail = lines.take_while(|l| !l.chars().any(char::is_alphabetic));
+    let mut found: Vec<usize> = std::iter::once(first)
+        .chain(numeric_tail)
+        .flat_map(|l| {
+            let numbers: String = l.chars().take_while(|c| !c.is_alphabetic()).collect();
+            numbers
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|t| t.parse::<usize>().ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|k| (1..=n).contains(k))
+        .map(|k| k - 1)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Ask the model which facts are redundant, outdated or not about the user, and drop exactly
+/// those. Facts it does not name stay verbatim, so a bad reply can only remove too little.
+/// Returns how many were removed.
+fn cleanup_facts_with(
+    data: &mut UserData,
+    mut ask: impl FnMut(&str) -> Result<String, String>,
+) -> usize {
+    let n = data.facts.len();
+    if n < CLEANUP_FACTS_AT {
+        return 0;
+    }
+    let reply = match ask(&build_cleanup_prompt(&data.facts)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("dọn facts lỗi: {e}");
+            return 0;
+        }
+    };
+    let remove = parse_cleanup(&reply, n);
+    if remove.len() * 100 > n * MAX_REMOVED_PERCENT {
+        eprintln!(
+            "dọn facts: đề nghị bỏ {}/{n} mục, quá nhiều nên bỏ qua",
+            remove.len()
+        );
+        return 0;
+    }
+    data.remove_facts(&remove);
+    remove.len()
+}
+
+/// Memory upkeep: tidy the facts first (so a full list does not push out good ones when new facts
+/// arrive), then fold old messages into the topics' summaries. Uses the `memory` tier if set.
 fn compact(cfg: &Config, data: &mut UserData) {
-    compact_with(data, |prompt| {
-        router::chat_with_backups(cfg, &[Msg::new("user", prompt)], 2048)
-    });
+    let ask = |prompt: &str| router::chat_for_memory(cfg, &[Msg::new("user", prompt)], 2048);
+    let before = data.facts.len();
+    let removed = cleanup_facts_with(data, &ask);
+    if removed > 0 {
+        eprintln!("dọn facts: bỏ {removed}/{before} mục");
+    }
+    compact_with(data, &ask);
 }
 
 #[cfg(test)]
@@ -1925,5 +2014,149 @@ SEARCHES: {}",
         let t = topics_text(&d);
         assert!(t.contains(&format!("#{a} cấu hình VLAN (đã có tóm tắt)")));
         assert!(t.contains(&format!("#{b} nấu phở")) && !t.contains("nấu phở (đã"));
+    }
+
+    // ----- fact cleanup and memory upkeep -----
+
+    fn data_with_facts(n: usize) -> UserData {
+        let mut d = UserData::default();
+        d.add_facts((1..=n).map(|i| format!("fact {i}")).collect());
+        d
+    }
+
+    fn numbers(upto: usize) -> String {
+        (1..=upto)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn cleanup_reply_is_read_from_the_remove_line() {
+        assert_eq!(parse_cleanup("REMOVE: 2, 5 ,9", 10), vec![1, 4, 8]);
+        assert_eq!(parse_cleanup("**REMOVE:** 3, 3, 1", 10), vec![0, 2]);
+        assert_eq!(parse_cleanup("remove: 4 (trùng với 2)", 10), vec![3]);
+        let spread = "REMOVE:\n7,\n8\nLý do: dòng 1 trùng";
+        assert_eq!(parse_cleanup(spread, 10), vec![6, 7]);
+    }
+
+    #[test]
+    fn cleanup_ignores_bad_numbers_and_replies_without_the_header() {
+        assert!(parse_cleanup("REMOVE: (không có)", 10).is_empty());
+        assert!(parse_cleanup("REMOVE: 0, 11, 99", 10).is_empty());
+        assert!(parse_cleanup("Bỏ các dòng 2 và 3", 10).is_empty());
+        assert!(parse_cleanup("", 10).is_empty());
+    }
+
+    #[test]
+    fn cleanup_removes_only_the_listed_facts() {
+        let mut d = data_with_facts(CLEANUP_FACTS_AT);
+        let last = format!("\n{CLEANUP_FACTS_AT}. fact {CLEANUP_FACTS_AT}");
+        let removed = cleanup_facts_with(&mut d, |prompt| {
+            assert!(prompt.contains("\n1. fact 1\n") && prompt.contains(&last));
+            Ok("REMOVE: 2, 4".to_string())
+        });
+        assert_eq!(removed, 2);
+        assert_eq!(d.facts.len(), CLEANUP_FACTS_AT - 2);
+        assert!(d.facts.iter().all(|f| f != "fact 2" && f != "fact 4"));
+        assert_eq!(d.facts[0], "fact 1");
+    }
+
+    #[test]
+    fn cleanup_waits_for_enough_facts_and_does_not_call_the_model_before() {
+        let mut d = data_with_facts(CLEANUP_FACTS_AT - 1);
+        let calls = std::cell::Cell::new(0);
+        let removed = cleanup_facts_with(&mut d, |_| {
+            calls.set(calls.get() + 1);
+            Ok("REMOVE: 1".to_string())
+        });
+        assert_eq!((removed, calls.get()), (0, 0));
+        assert_eq!(d.facts.len(), CLEANUP_FACTS_AT - 1);
+    }
+
+    #[test]
+    fn cleanup_stops_at_the_share_limit_and_a_failed_call_changes_nothing() {
+        let limit = CLEANUP_FACTS_AT * MAX_REMOVED_PERCENT / 100;
+        let mut d = data_with_facts(CLEANUP_FACTS_AT);
+        let at_limit = cleanup_facts_with(&mut d, |_| Ok(format!("REMOVE: {}", numbers(limit))));
+        assert_eq!(at_limit, limit);
+        let mut d = data_with_facts(CLEANUP_FACTS_AT);
+        let over = cleanup_facts_with(&mut d, |_| Ok(format!("REMOVE: {}", numbers(limit + 1))));
+        assert_eq!((over, d.facts.len()), (0, CLEANUP_FACTS_AT));
+        assert_eq!(cleanup_facts_with(&mut d, |_| Err("429".into())), 0);
+        assert_eq!(d.facts.len(), CLEANUP_FACTS_AT);
+    }
+
+    const LIVE_TRANSCRIPT: &str = "user: Tôi muốn cài trình duyệt Pale Moon trên Ubuntu và bật plugin NPAPI để mở trang quản trị của một camera cũ. Hướng dẫn giúp tôi.\n\
+assistant: Bạn tải file .tar.xz từ trang chủ Pale Moon, giải nén rồi chạy ./palemoon. Plugin NPAPI thì đặt vào thư mục ~/.mozilla/plugins.\n\
+user: tar -zxf palemoon-35.0.3.linux-x86_64-gtk3.tar.xz  gzip: stdin: not in gzip format\n\
+assistant: Lỗi do bạn dùng cờ -z (gzip) cho file .tar.xz. Đổi thành -J: tar -xJf tên_file.\n\
+user: giải nén xong, trong thư mục có file palemoon và palemoon-bin, chạy file nào?\n\
+assistant: Chạy file palemoon, đó là trình khởi chạy chính: ./palemoon\n";
+
+    /// Made-up facts: 2 and 3 repeat (the older, 2, should go), 5 is outdated by 6, 7 and 10 are
+    /// general knowledge, 8 is a one-off measurement. A good cleanup removes 2, 5, 7, 8 and 10.
+    const LIVE_FACTS: [&str; 12] = [
+        "Tên người dùng là Minh.",
+        "Người dùng có một máy lọc không khí.",
+        "User has an air purifier.",
+        "Người dùng làm kỹ sư phần mềm, dùng Rust và Python.",
+        "Tấm pin mặt trời của người dùng hướng Bắc.",
+        "Người dùng đã chuyển tấm pin sang hướng Nam.",
+        "Telegram Desktop là ứng dụng chính thức do Telegram phát triển.",
+        "Đo công suất 150W lúc 10:30 sáng.",
+        "Router của người dùng là Linksys WRT1200AC.",
+        "Cáp RJ45–DB9 thường dùng cho kết nối serial.",
+        "Người dùng sống ở Việt Nam.",
+        "Người dùng thích nghe nhạc không lời khi làm việc.",
+    ];
+
+    fn live_ask(cfg: &Config, side: &str, prompt: &str) -> Result<String, String> {
+        let msgs = [Msg::new("user", prompt)];
+        if side == "classify" {
+            let (p, model) = cfg.resolve("classify");
+            return llm::chat(p, model, &msgs, 2048);
+        }
+        let (p, model, effort, max) = cfg.memory_tier().ok_or("chưa cấu hình tier memory")?;
+        llm::chat_usage(p, model, &msgs, max.max(2048), effort).map(|(text, _)| text)
+    }
+
+    /// Compare the classify chain with the `memory` tier on made-up data, so no real conversation
+    /// is sent: `cargo test live_memory -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_memory() {
+        let path = std::env::var("TEST_CONFIG").unwrap_or("config.json".into());
+        let cfg = Config::load(&path).expect("config");
+        let facts: Vec<String> = LIVE_FACTS.iter().map(|f| f.to_string()).collect();
+        let compaction = build_compaction_prompt("cài Pale Moon", &[], "", LIVE_TRANSCRIPT);
+        for side in ["classify", "memory"] {
+            let started = Instant::now();
+            println!("\n===== {side}: tóm tắt");
+            match live_ask(&cfg, side, &compaction) {
+                Ok(r) => println!("{r}"),
+                Err(e) => println!("LỖI {e}"),
+            }
+            println!(
+                "({side} tóm tắt mất {:.1}s)",
+                started.elapsed().as_secs_f32()
+            );
+            let started = Instant::now();
+            println!("===== {side}: dọn facts (muốn bỏ 2, 5, 7, 8, 10)");
+            match live_ask(&cfg, side, &build_cleanup_prompt(&facts)) {
+                Ok(r) => println!(
+                    "{r}\n-> bỏ (từ 1): {:?}",
+                    parse_cleanup(&r, facts.len())
+                        .iter()
+                        .map(|i| i + 1)
+                        .collect::<Vec<_>>()
+                ),
+                Err(e) => println!("LỖI {e}"),
+            }
+            println!(
+                "({side} dọn facts mất {:.1}s)",
+                started.elapsed().as_secs_f32()
+            );
+        }
     }
 }

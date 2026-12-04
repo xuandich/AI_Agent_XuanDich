@@ -476,6 +476,16 @@ impl UserData {
         }
     }
 
+    /// Drop the facts at these zero-based positions; out-of-range and repeated ones are ignored.
+    pub fn remove_facts(&mut self, positions: &[usize]) {
+        let drop: HashSet<usize> = positions.iter().copied().collect();
+        let mut index = 0;
+        self.facts.retain(|_| {
+            index += 1;
+            !drop.contains(&(index - 1))
+        });
+    }
+
     /// Reset the monthly counters when the month changes (in the configured timezone).
     pub fn roll_month(&mut self, tz_hours: i32) {
         let m = month_key(tz_hours);
@@ -1052,5 +1062,15 @@ mod tests {
             !hints.last().unwrap().1.contains('—'),
             "oldest topic has no hint"
         );
+    }
+
+    #[test]
+    fn remove_facts_drops_by_position_and_ignores_bad_ones() {
+        let mut d = UserData::default();
+        d.add_facts((0..6).map(|i| format!("f{i}")).collect());
+        d.remove_facts(&[1, 4, 4, 99]);
+        assert_eq!(d.facts, vec!["f0", "f2", "f3", "f5"]);
+        d.remove_facts(&[]);
+        assert_eq!(d.facts.len(), 4);
     }
 }

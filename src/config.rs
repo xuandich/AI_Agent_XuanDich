@@ -382,17 +382,27 @@ impl Config {
     pub fn classify_backups(&self) -> Vec<(&Provider, &str, Option<&str>, u32)> {
         ["classify_backup", "classify_backup2", "classify_backup3"]
             .iter()
-            .filter_map(|name| {
-                let t = self.tiers.get(*name)?;
-                let p = self.providers.get(&t.provider).filter(|p| p.enabled)?;
-                Some((
-                    p,
-                    t.model.as_str(),
-                    t.effort.as_deref(),
-                    self.max_tokens(name),
-                ))
-            })
+            .filter_map(|name| self.tier_call(name))
             .collect()
+    }
+
+    /// The optional `memory` tier: a stronger model for the rare memory jobs (compaction, fact
+    /// cleanup). Absent, or with its provider disabled: those jobs use the classify chain.
+    pub fn memory_tier(&self) -> Option<(&Provider, &str, Option<&str>, u32)> {
+        self.tier_call("memory")
+    }
+
+    /// Provider, model, effort and token budget of an optional tier; `None` if the tier is absent
+    /// or its provider is disabled.
+    fn tier_call(&self, name: &str) -> Option<(&Provider, &str, Option<&str>, u32)> {
+        let t = self.tiers.get(name)?;
+        let p = self.providers.get(&t.provider).filter(|p| p.enabled)?;
+        Some((
+            p,
+            t.model.as_str(),
+            t.effort.as_deref(),
+            self.max_tokens(name),
+        ))
     }
 
     /// The tier's thinking effort, if set.
@@ -455,6 +465,28 @@ mod tests {
         // the fallback tier itself, or a failure on the fallback provider, has no fallback
         assert!(c.fallback_for("casual", cf).is_none());
         assert!(c.fallback_for("social", cf).is_none());
+    }
+
+    #[test]
+    fn memory_tier_is_optional_and_needs_an_enabled_provider() {
+        assert!(Config::parse(&sample("")).unwrap().memory_tier().is_none());
+        let with = |provider: &str| {
+            let raw = sample("").replace(
+                r#""tiers":{"#,
+                &format!(
+                    r#""tiers":{{"memory":{{"provider":"{provider}","model":"mm","effort":"low","max_tokens":999}},"#
+                ),
+            );
+            Config::parse(&raw).unwrap()
+        };
+        let c = with("ds");
+        let (p, model, effort, max) = c.memory_tier().unwrap();
+        assert_eq!(
+            (p.base_url.as_str(), model, effort, max),
+            ("https://ds.example", "mm", Some("low"), 999)
+        );
+        // the "claude" provider is disabled in the sample: the tier is skipped, not an error
+        assert!(with("claude").memory_tier().is_none());
     }
 
     #[test]

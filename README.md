@@ -19,7 +19,8 @@ Telegram ──long-poll──▶ ai-bot (router) ──▶ phân loại ──�
 
 | Tier | Dùng cho | Mặc định |
 |---|---|---|
-| `classify` | Phân loại mỗi tin nhắn, tóm tắt lịch sử | Cloudflare `@cf/openai/gpt-oss-20b` |
+| `classify` | Phân loại mỗi tin nhắn (và nén bộ nhớ nếu không có tier `memory`) | Cloudflare `@cf/openai/gpt-oss-20b` |
+| `memory` (tùy chọn) | Nén bộ nhớ và dọn facts, việc hiếm nên đáng dùng model tốt hơn | Không đặt thì dùng chuỗi `classify`; ví dụ Claude Haiku, `effort` `low` |
 | `casual` | Chào hỏi, câu ngắn | Cloudflare `gpt-oss-20b` |
 | `social` | Đời sống, trò chuyện | DeepSeek `deepseek-chat` |
 | `technical` | Code, debug, mạng | DeepSeek `deepseek-chat` |
@@ -44,7 +45,8 @@ Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một 
 | Lịch sử lưu trên máy | tối đa 60 tin, mỗi tin tối đa 4.000 ký tự |
 
 - **Hạn chế chủ đề na ná nhau:** bộ phân loại được dặn chọn chủ đề có sẵn khi còn nghi ngờ, chỉ nói `new` khi rõ ràng khác mọi chủ đề đã có. Nếu vẫn nói `new`, bot so tên chủ đề mới với các chủ đề cũ (so từ khoá chung, bỏ từ thừa như "làm sao", "thế nào"; cần chung ít nhất 2 từ và ít nhất 60% tổng số từ khoá) và dùng lại chủ đề cũ nếu giống rõ ràng. Lần nén đầu tiên, model đặt lại tên ngắn gọn cho chủ đề để lần phân loại sau dễ khớp hơn. Câu chào và nói chuyện phiếm (`casual`) không bao giờ tạo chủ đề mới.
-- Khi lưu đủ 28 tin, các tin cũ (giữ lại 16 tin gần nhất) được gộp vào bộ nhớ dài hạn bằng model `classify` (lỗi thì thử các backup), **mỗi chủ đề một lượt gọi**: sự thật **mới** về người dùng (tên, thiết bị, sở thích rõ ràng) vào `facts`, còn dự án, quyết định, việc dang dở vào tóm tắt của chủ đề. Các lượt `casual` và lượt gọi lỗi được bỏ qua khi tóm tắt.
+- Khi lưu đủ 28 tin, các tin cũ (giữ lại 16 tin gần nhất) được gộp vào bộ nhớ dài hạn bằng tier `memory` nếu có (không thì `classify`; lỗi thì thử các backup), **mỗi chủ đề một lượt gọi**: sự thật **mới** về người dùng (tên, thiết bị, sở thích rõ ràng) vào `facts`, còn dự án, quyết định, việc dang dở vào tóm tắt của chủ đề. Các lượt `casual` và lượt gọi lỗi được bỏ qua khi tóm tắt.
+- **Dọn facts:** trước mỗi lần nén, nếu có từ 30 facts trở lên, model được nhờ chỉ ra những mục cần bỏ (trùng ý, mâu thuẫn với mục mới hơn, không phải về người dùng, số đo nhất thời). Mục nào không bị nêu số thì giữ nguyên chữ, và nếu model đề nghị bỏ quá 70% thì bot bỏ qua cả lượt. Dọn trước để danh sách đầy (60 mục) không đẩy mất facts tốt khi có facts mới.
 - Nếu việc nén của một chủ đề lỗi, các tin cũ của chủ đề đó được **giữ lại** để thử lại sau vài tin nữa (không thử mỗi tin), các chủ đề khác vẫn được nén bình thường. Nếu vẫn lỗi cho tới khi chạm giới hạn 60 tin thì các tin cũ nhất bị loại.
 - Dữ liệu từ phiên bản trước (một tóm tắt chung) được tự động chuyển thành một chủ đề tên "Hội thoại trước đây".
 - Khi một lượt gọi LLM lỗi, câu hỏi vẫn được lưu để "thử lại đi" có ngữ cảnh.
@@ -93,7 +95,7 @@ Sao chép `config.example.json` thành `config.json` và điền thông tin. Fil
 | `web_search` | Tìm kiếm internet: `provider` (DeepSeek kiểu `openai`, hoặc Claude kiểu `anthropic` dùng công cụ tìm kiếm của Anthropic, tối đa 2 lượt mỗi câu), `model` (mặc định `deepseek-flash`; với Claude đặt ví dụ `claude-haiku-5-5`), `monthly_limit` (số lượt mỗi người mỗi tháng, mặc định 30; `0` = không giới hạn). Bỏ mục này để không bao giờ tìm |
 | `kv` | Cloudflare KV: `account_id`, `namespace_id`, `api_token`. Bỏ mục này để chạy chỉ với dữ liệu local |
 | `providers` | Danh sách provider: `kind` (`openai` hoặc `anthropic`), `base_url`, `api_key`, `enabled` |
-| `tiers` | Gán `provider` và `model` cho `classify`, `casual`, `social`, `technical`, `research`. Có thể thêm `max_tokens` cho từng tier (mặc định 1024 / 1024 / 2048 / 4096 / 8192); model suy luận dùng một phần số này để "suy nghĩ", đặt quá thấp sẽ không ra đáp án |
+| `tiers` | Gán `provider` và `model` cho `classify`, `casual`, `social`, `technical`, `research` (và tùy chọn `memory`, `classify_backup`, `classify_backup2`, `classify_backup3`). Có thể thêm `max_tokens` cho từng tier (mặc định 1024 / 1024 / 2048 / 4096 / 8192); model suy luận dùng một phần số này để "suy nghĩ", đặt quá thấp sẽ không ra đáp án |
 
 **Giọng trả lời (`style` trong `users`)** — chọn trên trang cấu hình hoặc sửa thẳng trong `config.json`. Bot luôn xưng "tôi", gọi bạn là "bạn".
 

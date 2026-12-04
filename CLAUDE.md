@@ -28,7 +28,8 @@ Báo kết quả:
 - Nói rõ đã chạy những lệnh nào và kết quả ra sao. Lệnh nào không chạy được thì nói thẳng, không ghi là đã kiểm tra.
 
 ## Phần cứng và ràng buộc
-- Flash trống chỉ ~15 MB, RAM trống ~400 MB. Dữ liệu chạy trong RAM (`/tmp/ai-bot`), mất khi reboot, nên có sao lưu lên Cloudflare KV.
+- Flash trống chỉ ~15 MB, RAM trống ~400 MB. Dữ liệu chạy trong RAM (`/tmp/ai-bot` là tmpfs, đã kiểm trên router), mất khi reboot, nên có sao lưu lên Cloudflare KV.
+- **Quy tắc:** dữ liệu bộ nhớ (lịch sử, facts, tóm tắt) chỉ nằm trong RAM, không bao giờ ghi ra flash của router. Tính năng mới không được thêm file cache hay backup của bộ nhớ ra đĩa; nơi sao lưu duy nhất là Cloudflare KV. Config và binary nằm trên flash vì không phải dữ liệu bộ nhớ. Trên Ubuntu dev `data_dir` là thư mục thường, chỉ để test.
 - Binary release ~1.5 MB (opt-level z, LTO, panic=abort, strip).
 - Không dùng tokio. HTTP đồng bộ bằng `ureq` (rustls/ring), `serde`, `serde_json`, `signal-hook`.
 
@@ -37,6 +38,7 @@ Báo kết quả:
 - Mỗi câu hỏi qua **một lượt phân loại** (Groq, miễn phí) trả 4 từ: `LABEL TOPIC CODE SEARCH`, ví dụ `technical 3 nocode nosearch`. Rồi chọn model theo tier trong `config.json`:
   - `classify` → Groq `openai/gpt-oss-20b`; lỗi thì thử lần lượt `classify_backup` (Cloudflare), `classify_backup2` (Claude Haiku, effort low), cuối cùng rơi về `social`. Groq free chỉ 8000 token/phút cho cả tổ chức (~10 lượt phân loại/phút) nên có thể 429, khi đó sang backup.
   - Thực tế đang chạy: `casual`, `social`, `technical` → Claude `claude-haiku-5-5` (effort medium); `research` → Claude `claude-sonnet-5-5` (effort medium, 8192 token).
+  - Nén bộ nhớ và dọn facts dùng tier tùy chọn `memory` (thực tế: Claude `claude-haiku-5-5`, effort low, 4096 token); thiếu, tắt hoặc lỗi thì rơi về chuỗi classify (`router::chat_for_memory`). Nén chạy sau khi đã trả lời nhưng giữ khóa của người dùng đó, nên tin kế tiếp của họ phải chờ nén xong.
   - Cấu hình mẫu / thiết kế ban đầu (để tiết kiệm): `casual` → Cloudflare `@cf/openai/gpt-oss-20b`, `social`/`technical` → DeepSeek `deepseek-chat`, `research` → DeepSeek `deepseek-reasoner`. Muốn quay lại thì đổi `tiers` trong `config.json`.
   - Provider tắt thì tier rơi về `social`. `fallback_tier` (mặc định `casual`) để thử lại khi provider lỗi.
 - `casual` gồm chào hỏi, cảm ơn, xã giao ngắn và câu hỏi về chính bot. `casual` không tạo chủ đề và không bị tóm tắt.
@@ -54,14 +56,15 @@ Báo kết quả:
 - `admin.listen` là một chuỗi `IP:cổng` hoặc một danh sách (nhiều địa chỉ LAN của router; địa chỉ chưa bind được, ví dụ giao diện ZeroTier lên sau bot, được thử lại mỗi 15 giây). Trên Ubuntu phải là `127.0.0.1:…` (IP của router không bind được). `config.json.*` nằm trong `.gitignore` vì backup chứa khóa.
 
 ## Bộ nhớ (src/store.rs)
-- Tách theo **chủ đề**: tối đa 16 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~300 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 60 "facts" về người dùng. Ngữ cảnh ngắn hạn là **toàn bộ tin đang lưu** theo thời gian, không lọc theo chủ đề (`UserData::context`), vì nhãn chủ đề do model nhỏ đoán và có thể sai; nén bộ nhớ giữ số tin này trong khoảng 16–28. Nhãn chủ đề chỉ dùng để chọn bản tóm tắt dài hạn và xếp tóm tắt khi nén. Đo trên router (2026-12-04): trung bình ~350 ký tự mỗi tin, nên gửi hết chỉ thêm khoảng 1k token mỗi lượt (ước lượng).
+- Tách theo **chủ đề**: tối đa 16 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~300 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 60 "facts" về người dùng. Ngữ cảnh ngắn hạn là **toàn bộ tin đang lưu** theo thời gian, không lọc theo chủ đề (`UserData::context`), vì nhãn chủ đề do model nhỏ đoán và có thể sai; nén bộ nhớ giữ số tin này trong khoảng 16–28. Nhãn chủ đề chỉ dùng để chọn bản tóm tắt dài hạn và xếp tóm tắt khi nén. Đo trên router (2026-12-04): trung bình ~350 ký tự mỗi tin; 3 lượt đầu sau khi đổi tốn trung bình ~6,6k token vào mỗi lượt (gồm cả facts và tóm tắt), theo bộ đếm `tokens_in`. Phần tăng so với trước chưa tách được. Theo giá trong config (Haiku 0,1 $/triệu token vào) thì chưa đáng kể.
 - Chống chủ đề trùng: bộ phân loại thấy danh sách chủ đề hiện có (kèm dòng đầu bản tóm tắt của 5 chủ đề gần dùng nhất, `topic_hints`); `titles_similar` (≥2 từ khoá chung và ≥60%) gộp tiêu đề na ná.
+- Dọn facts (`cleanup_facts_with`): trước mỗi lần nén, nếu có ≥30 facts, model chỉ ra số thứ tự các mục cần bỏ (trùng, mâu thuẫn, không phải về người dùng, số đo nhất thời); mục không được nêu thì giữ nguyên, đề nghị bỏ >70% thì bỏ qua. Làm trước khi nén vì `add_facts` đẩy mục cũ nhất ra khi đầy 60, trong khi rác còn lại.
 - Nén bộ nhớ khi có 28 tin: giữ 16 tin gần nhất, mỗi chủ đề một lượt gọi LLM. Chủ đề lỗi giữ nguyên tin và lùi lại bằng `compact_retry_at`. Lệnh lỗi được đánh dấu `failed`, không bao giờ đem đi tóm tắt.
 - Sao lưu: file JSON cục bộ + Cloudflare KV key `user_<chat_id>`, gom lại (`backup_interval_secs`=60), đẩy ngay khi nhận SIGTERM (`term_timeout 15` trong procd). **Quy tắc đồng bộ:** chưa đọc được KV thì không bao giờ ghi lên KV (`SyncGate` trong `backup.rs`). Khởi động: người có file local được coi là đã đồng bộ; người chưa có file thì khôi phục từ KV (thử 6 lần × 10 giây). Người nào vẫn chưa đọc được KV thì bị chặn: không đẩy KV (kể cả khi tắt), không xử lý tin (trả "bộ nhớ đang đồng bộ"), không cho xoá từ trang admin, và được thử lại ở tin nhắn kế tiếp. `/help` vẫn trả lời. Lý do: sau reboot router mạng lên chậm, bot từng chạy với dữ liệu rỗng rồi ghi đè bản sao lưu tốt trên KV.
 
 ## Cấu trúc thư mục
 - `src/main.rs` — vòng lặp chính, xử lý lệnh, `respond`, nén bộ nhớ, tắt an toàn
-- `src/router.rs` — prompt và phân tích kết quả phân loại; `chat_with_backups` (Groq rồi các backup) dùng cho cả phân loại lẫn nén bộ nhớ
+- `src/router.rs` — prompt và phân tích kết quả phân loại; `chat_with_backups` (Groq rồi các backup) cho phân loại, `chat_for_memory` (tier `memory` rồi chuỗi đó) cho nén bộ nhớ và dọn facts; có test với máy chủ HTTP giả
 - `src/llm.rs` — gọi LLM (kind `openai` và `anthropic`), tìm kiếm, đọc `usage`
 - `src/store.rs` — dữ liệu người dùng, chủ đề, lưu file
 - `src/config.rs` — đọc và kiểm tra `config.json`, `Policy` từng người
@@ -102,4 +105,4 @@ Cross-compile ARM: `cargo-zigbuild` + Zig (venv `~/.local/zigenv`), target `armv
 - Bộ phân loại: định nghĩa `casual` từng quá hẹp nên câu "bạn là ai?" đi sang DeepSeek. Mỗi lần sửa `CLASSIFY_PROMPT` cần chạy lại `live_labels`.
 - Test chạy thật tốn token và cần `config.json`, nên đều đánh `#[ignore]`.
 - Dùng cùng một token Telegram ở hai nơi cùng lúc sẽ mất tin.
-- Bot "quên mạch" (2026-12-04): bộ phân loại nhỏ gán nhầm chủ đề, mà model trả lời chỉ thấy tin của chủ đề đó; một lần nhầm kéo theo các tin sau. Đã bỏ lọc ngữ cảnh theo chủ đề. Tóm tắt và facts cũng từng ghi sai vì diễn giải câu trả lời cộc lốc; prompt nén đã dặn chỉ ghi khi người dùng nói rõ.
+- Bot "quên mạch" (2026-12-04): bộ phân loại nhỏ gán nhầm chủ đề, mà model trả lời chỉ thấy tin của chủ đề đó; một lần nhầm kéo theo các tin sau. Đã bỏ lọc ngữ cảnh theo chủ đề. Tóm tắt và facts cũng từng ghi sai vì diễn giải câu trả lời cộc lốc; prompt nén đã dặn chỉ ghi khi người dùng nói rõ. Trên router, facts từng đầy 60 mục toàn trùng, mâu thuẫn và kiến thức chung; dọn facts và tier `memory` ra đời từ đó. `cargo test live_memory -- --ignored --nocapture` so Groq với tier `memory` trên dữ liệu tự dựng (một mẫu mỗi bên: Haiku sát mong muốn hơn, chưa đủ để kết luận).
