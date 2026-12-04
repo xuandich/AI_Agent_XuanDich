@@ -33,18 +33,18 @@ Telegram ──long-poll──▶ ai-bot (router) ──▶ phân loại ──�
 
 ### Bộ nhớ hội thoại
 
-Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một cái tên và một tóm tắt riêng; mỗi tin nhắn được gắn vào một chủ đề. Mỗi lượt gửi cho LLM gồm: **sự thật đã nhớ về bạn** + **tóm tắt của đúng chủ đề đó** + **các tin gần nhất của chủ đề đó** + câu hỏi mới. Nếu lượt trao đổi gần nhất thuộc chủ đề khác, nó vẫn được gửi kèm (2 tin) làm lưới an toàn phòng khi chọn chủ đề sai. Nhờ vậy tin của chủ đề khác không làm nhiễu, và kích thước phần gửi đi có giới hạn cứng:
+Bộ nhớ được **tách theo chủ đề**. Mỗi chủ đề có id, một cái tên và một tóm tắt riêng; mỗi tin nhắn được gắn vào một chủ đề. Mỗi lượt gửi cho LLM gồm: **sự thật đã nhớ về bạn** + **tóm tắt của chủ đề được chọn** + **toàn bộ tin đang lưu theo thứ tự thời gian** (không lọc theo chủ đề) + câu hỏi mới. Chủ đề do một model nhỏ đoán nên có thể sai; vì mạch hội thoại không phụ thuộc vào nhãn đó, đoán sai chỉ làm lệch bản tóm tắt dài hạn chứ không làm bot quên chuyện vừa nói. Kích thước phần gửi đi có giới hạn cứng:
 
 | Thành phần | Giới hạn |
 |---|---|
-| Tin gần nhất của chủ đề | 4 (casual), 6 (social), 10 (technical, research); mỗi tin tối đa 2.000 ký tự |
+| Tin gửi làm ngữ cảnh | toàn bộ tin đang lưu (16–28 tin, tuỳ lúc nén); mỗi tin tối đa 2.000 ký tự |
 | Chủ đề | tối đa 16; chủ đề lâu không dùng nhất bị loại |
 | Sự thật về người dùng (`facts`) | tối đa 60 mục, chỉ thêm mới (xoá bằng `/forget`) |
 | Tóm tắt mỗi chủ đề | khoảng 300 từ |
 | Lịch sử lưu trên máy | tối đa 60 tin, mỗi tin tối đa 4.000 ký tự |
 
 - **Hạn chế chủ đề na ná nhau:** bộ phân loại được dặn chọn chủ đề có sẵn khi còn nghi ngờ, chỉ nói `new` khi rõ ràng khác mọi chủ đề đã có. Nếu vẫn nói `new`, bot so tên chủ đề mới với các chủ đề cũ (so từ khoá chung, bỏ từ thừa như "làm sao", "thế nào"; cần chung ít nhất 2 từ và ít nhất 60% tổng số từ khoá) và dùng lại chủ đề cũ nếu giống rõ ràng. Lần nén đầu tiên, model đặt lại tên ngắn gọn cho chủ đề để lần phân loại sau dễ khớp hơn. Câu chào và nói chuyện phiếm (`casual`) không bao giờ tạo chủ đề mới.
-- Khi lưu đủ 20 tin, các tin cũ được gộp vào bộ nhớ dài hạn bằng model `classify`, **mỗi chủ đề một lượt gọi**: sự thật **mới** về người dùng (tên, thiết bị, sở thích rõ ràng) vào `facts`, còn dự án, quyết định, việc dang dở vào tóm tắt của chủ đề. Các lượt `casual` và lượt gọi lỗi được bỏ qua khi tóm tắt.
+- Khi lưu đủ 28 tin, các tin cũ (giữ lại 16 tin gần nhất) được gộp vào bộ nhớ dài hạn bằng model `classify` (lỗi thì thử các backup), **mỗi chủ đề một lượt gọi**: sự thật **mới** về người dùng (tên, thiết bị, sở thích rõ ràng) vào `facts`, còn dự án, quyết định, việc dang dở vào tóm tắt của chủ đề. Các lượt `casual` và lượt gọi lỗi được bỏ qua khi tóm tắt.
 - Nếu việc nén của một chủ đề lỗi, các tin cũ của chủ đề đó được **giữ lại** để thử lại sau vài tin nữa (không thử mỗi tin), các chủ đề khác vẫn được nén bình thường. Nếu vẫn lỗi cho tới khi chạm giới hạn 60 tin thì các tin cũ nhất bị loại.
 - Dữ liệu từ phiên bản trước (một tóm tắt chung) được tự động chuyển thành một chủ đề tên "Hội thoại trước đây".
 - Khi một lượt gọi LLM lỗi, câu hỏi vẫn được lưu để "thử lại đi" có ngữ cảnh.

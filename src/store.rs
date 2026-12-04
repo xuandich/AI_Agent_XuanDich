@@ -19,8 +19,6 @@ const TITLE_CHARS: usize = 60;
 const STORE_CHARS: usize = 4000;
 /// Longest message re-sent to the LLM as conversation context (chars).
 const WINDOW_CHARS: usize = 2000;
-/// Latest messages always sent as context, regardless of topic (3 exchanges).
-const RECENT_TAIL: usize = 6;
 /// Topics that get a summary hint in the classifier's list, and the hint's length.
 const HINTED_TOPICS: usize = 5;
 const HINT_CHARS: usize = 100;
@@ -28,16 +26,6 @@ const HINT_CHARS: usize = 100;
 pub const FAILED_REPLY: &str = "[không trả lời được do lỗi hệ thống]";
 /// Title of the topic that legacy (pre-topics) history is moved into.
 pub const LEGACY_TOPIC_TITLE: &str = "Hội thoại trước đây";
-
-/// How many of a topic's recent messages to send as context: technical threads need more than
-/// small talk.
-pub fn window_for(tier: &str) -> usize {
-    match tier {
-        "technical" | "research" => 14,
-        "social" => 10,
-        _ => 6,
-    }
-}
 
 pub fn truncate_chars(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
@@ -345,26 +333,13 @@ impl UserData {
 
     // ---------- messages ----------
 
-    /// Context for a message about `topic`: that topic's last `n` messages, plus the very last
-    /// exchange when it belongs to another topic (a safety net in case the topic guess was wrong).
-    /// Always starts with a user message; long messages are shortened.
-    pub fn context(&self, topic: u32, n: usize) -> Vec<Msg> {
-        let len = self.messages.len();
-        let mut idx: Vec<usize> = (0..len)
-            .filter(|&i| self.messages[i].topic == topic)
-            .collect();
-        let skip = idx.len().saturating_sub(n);
-        idx.drain(..skip);
-        // Safety net: the topic label comes from a small model and can be wrong, so the most
-        // recent messages always go in, whatever their topic.
-        for i in len.saturating_sub(RECENT_TAIL)..len {
-            if !idx.contains(&i) {
-                idx.push(i);
-            }
-        }
-        idx.sort_unstable();
-        idx.into_iter()
-            .map(|i| &self.messages[i])
+    /// Short-term context for any message: every stored message in time order, whatever its
+    /// topic. The topic label comes from a small model and can be wrong, so keeping the thread
+    /// must not depend on it; compaction already keeps the stored history short. Always starts
+    /// with a user message; long messages are shortened.
+    pub fn context(&self) -> Vec<Msg> {
+        self.messages
+            .iter()
             .skip_while(|e| e.role != "user")
             .map(|e| Msg::new(&e.role, &truncate_chars(&e.content, WINDOW_CHARS)))
             .collect()
@@ -657,54 +632,35 @@ mod tests {
     // ----- context -----
 
     #[test]
-    fn context_takes_the_topics_messages_not_other_topics() {
-        let (d, a, _) = two_topics(4); // last exchange belongs to topic B
-        let ctx = d.context(a, 4);
-        let c = contents(&ctx);
-        // last 4 messages of A, plus the 6 most recent messages of any topic
-        assert_eq!(
-            c,
-            vec!["a-q2", "a-a2", "b-q2", "b-a2", "a-q3", "a-a3", "b-q3", "b-a3"]
-        );
-    }
-
-    #[test]
-    fn context_for_a_new_topic_is_only_the_recent_tail() {
+    fn context_is_every_stored_message_in_time_order_whatever_the_topic() {
         let (d, _, _) = two_topics(3);
-        let new_id = 99;
         assert_eq!(
-            contents(&d.context(new_id, 10)),
-            vec!["b-q1", "b-a1", "a-q2", "a-a2", "b-q2", "b-a2"]
+            contents(&d.context()),
+            vec![
+                "a-q0", "a-a0", "b-q0", "b-a0", "a-q1", "a-a1", "b-q1", "b-a1", "a-q2", "a-a2",
+                "b-q2", "b-a2"
+            ]
         );
     }
 
     #[test]
-    fn context_does_not_duplicate_when_last_exchange_is_in_the_topic() {
-        let (d, _, b) = two_topics(3);
-        assert_eq!(
-            contents(&d.context(b, 2)),
-            vec!["b-q1", "b-a1", "a-q2", "a-a2", "b-q2", "b-a2"]
-        );
+    fn context_of_an_empty_history_is_empty() {
+        assert!(UserData::default().context().is_empty());
     }
 
     #[test]
     fn context_starts_with_user_and_truncates_long_messages() {
         let mut d = UserData::default();
         let t = d.topic_for_new("x");
+        d.push("assistant", "stray", "social", t); // an orphaned reply must not lead the context
         d.push("user", &"x".repeat(10_000), "social", t);
         d.push("assistant", &"y".repeat(10_000), "social", t);
-        let w = d.context(t, 3); // n=3 would cut mid-pair on a 2-message topic: fine here
-        assert_eq!(w.first().unwrap().role, "user");
-        assert!(w[0].content.chars().count() <= WINDOW_CHARS + 1);
-        // odd window over pairs never starts on an assistant message
-        let (d, a, _) = two_topics(3);
-        assert_eq!(d.context(a, 3).first().unwrap().role, "user");
-    }
-
-    #[test]
-    fn window_size_depends_on_tier() {
-        assert!(window_for("technical") > window_for("social"));
-        assert!(window_for("social") > window_for("casual"));
+        let w = d.context();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].role, "user");
+        assert!(w
+            .iter()
+            .all(|m| m.content.chars().count() <= WINDOW_CHARS + 1));
     }
 
     // ----- topics -----

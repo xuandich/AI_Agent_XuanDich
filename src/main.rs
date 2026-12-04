@@ -20,7 +20,9 @@ use store::{Store, UserData};
 use telegram::Telegram;
 
 const SYSTEM_PROMPT: &str = "Bạn là trợ lý AI chạy trên router của người dùng, trả lời ngắn gọn, \
-rõ ràng, bằng ngôn ngữ người dùng đang dùng.";
+rõ ràng, bằng ngôn ngữ người dùng đang dùng. Lịch sử trò chuyện bên dưới có thể gồm nhiều chủ đề: \
+chỉ dùng phần liên quan tới câu hỏi mới. Khi người dùng nhắc tới điều đã nói trước đó, hãy tìm trong \
+lịch sử; chỉ khi thật sự không thấy mới nói là không thấy, và không bịa.";
 
 /// Tone rule shared by all styles: plain speech, "tôi - bạn", no stock phrases.
 const TONE_BASE: &str = "Giọng điệu: nói chuyện tự nhiên như người thật, bằng tiếng Việt đời thường. \
@@ -810,7 +812,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
             &format!("Tóm tắt chủ đề «{}» trước đó:\n{}", t.title, t.summary),
         ));
     }
-    msgs.extend(data.context(topic_id, store::window_for(tier)));
+    msgs.extend(data.context());
     msgs.push(Msg::new("user", text));
 
     let mut note = plan.note.clone();

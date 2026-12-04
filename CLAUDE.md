@@ -54,14 +54,14 @@ Báo kết quả:
 - `admin.listen` là một chuỗi `IP:cổng` hoặc một danh sách (nhiều địa chỉ LAN của router; địa chỉ chưa bind được, ví dụ giao diện ZeroTier lên sau bot, được thử lại mỗi 15 giây). Trên Ubuntu phải là `127.0.0.1:…` (IP của router không bind được). `config.json.*` nằm trong `.gitignore` vì backup chứa khóa.
 
 ## Bộ nhớ (src/store.rs)
-- Tách theo **chủ đề**: tối đa 16 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~300 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 60 "facts" về người dùng. Cửa sổ ngữ cảnh 6/10/14 tin theo tier, thêm 6 tin gần nhất bất kể chủ đề làm lưới an toàn (`RECENT_TAIL`).
-- Chống chủ đề trùng: bộ phân loại thấy danh sách chủ đề hiện có; `titles_similar` (≥2 từ khoá chung và ≥60%) gộp tiêu đề na ná.
+- Tách theo **chủ đề**: tối đa 16 chủ đề (LRU), mỗi chủ đề có tiêu đề và bản tóm tắt ~300 từ. Tối đa 60 tin (mỗi tin ≤ 4000 ký tự), 60 "facts" về người dùng. Ngữ cảnh ngắn hạn là **toàn bộ tin đang lưu** theo thời gian, không lọc theo chủ đề (`UserData::context`), vì nhãn chủ đề do model nhỏ đoán và có thể sai; nén bộ nhớ giữ số tin này trong khoảng 16–28. Nhãn chủ đề chỉ dùng để chọn bản tóm tắt dài hạn và xếp tóm tắt khi nén. Đo trên router (2026-12-04): trung bình ~350 ký tự mỗi tin, nên gửi hết chỉ thêm khoảng 1k token mỗi lượt (ước lượng).
+- Chống chủ đề trùng: bộ phân loại thấy danh sách chủ đề hiện có (kèm dòng đầu bản tóm tắt của 5 chủ đề gần dùng nhất, `topic_hints`); `titles_similar` (≥2 từ khoá chung và ≥60%) gộp tiêu đề na ná.
 - Nén bộ nhớ khi có 28 tin: giữ 16 tin gần nhất, mỗi chủ đề một lượt gọi LLM. Chủ đề lỗi giữ nguyên tin và lùi lại bằng `compact_retry_at`. Lệnh lỗi được đánh dấu `failed`, không bao giờ đem đi tóm tắt.
 - Sao lưu: file JSON cục bộ + Cloudflare KV key `user_<chat_id>`, gom lại (`backup_interval_secs`=60), đẩy ngay khi nhận SIGTERM (`term_timeout 15` trong procd). **Quy tắc đồng bộ:** chưa đọc được KV thì không bao giờ ghi lên KV (`SyncGate` trong `backup.rs`). Khởi động: người có file local được coi là đã đồng bộ; người chưa có file thì khôi phục từ KV (thử 6 lần × 10 giây). Người nào vẫn chưa đọc được KV thì bị chặn: không đẩy KV (kể cả khi tắt), không xử lý tin (trả "bộ nhớ đang đồng bộ"), không cho xoá từ trang admin, và được thử lại ở tin nhắn kế tiếp. `/help` vẫn trả lời. Lý do: sau reboot router mạng lên chậm, bot từng chạy với dữ liệu rỗng rồi ghi đè bản sao lưu tốt trên KV.
 
 ## Cấu trúc thư mục
 - `src/main.rs` — vòng lặp chính, xử lý lệnh, `respond`, nén bộ nhớ, tắt an toàn
-- `src/router.rs` — prompt và phân tích kết quả phân loại
+- `src/router.rs` — prompt và phân tích kết quả phân loại; `chat_with_backups` (Groq rồi các backup) dùng cho cả phân loại lẫn nén bộ nhớ
 - `src/llm.rs` — gọi LLM (kind `openai` và `anthropic`), tìm kiếm, đọc `usage`
 - `src/store.rs` — dữ liệu người dùng, chủ đề, lưu file
 - `src/config.rs` — đọc và kiểm tra `config.json`, `Policy` từng người
@@ -102,3 +102,4 @@ Cross-compile ARM: `cargo-zigbuild` + Zig (venv `~/.local/zigenv`), target `armv
 - Bộ phân loại: định nghĩa `casual` từng quá hẹp nên câu "bạn là ai?" đi sang DeepSeek. Mỗi lần sửa `CLASSIFY_PROMPT` cần chạy lại `live_labels`.
 - Test chạy thật tốn token và cần `config.json`, nên đều đánh `#[ignore]`.
 - Dùng cùng một token Telegram ở hai nơi cùng lúc sẽ mất tin.
+- Bot "quên mạch" (2026-12-04): bộ phân loại nhỏ gán nhầm chủ đề, mà model trả lời chỉ thấy tin của chủ đề đó; một lần nhầm kéo theo các tin sau. Đã bỏ lọc ngữ cảnh theo chủ đề. Tóm tắt và facts cũng từng ghi sai vì diễn giải câu trả lời cộc lốc; prompt nén đã dặn chỉ ghi khi người dùng nói rõ.
