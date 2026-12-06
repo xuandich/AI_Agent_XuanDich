@@ -319,6 +319,8 @@ fn usd(x: f64) -> String {
 struct Money<'a> {
     pricing: &'a HashMap<String, config::Price>,
     budget: Option<f64>,
+    /// Dollars per internet search, on top of the tokens.
+    search_fee: f64,
 }
 
 /// `quota` 0 = unlimited. `search`: None = search is off, Some(None) = unlimited, Some(Some(n)) = cap.
@@ -357,11 +359,18 @@ fn usage_text(
     } else if data.tokens_total() > 0 {
         s.push_str(&format!("\nToken đã dùng: {}", data.tokens_total()));
     }
-    let cost = data.cost_usd(money.pricing);
+    let cost = data.total_cost_usd(money.pricing, money.search_fee);
     match money.budget {
         Some(b) => s.push_str(&format!("\nChi phí ước tính: {}/${b:.2}", usd(cost))),
         None if cost > 0.0 => s.push_str(&format!("\nChi phí ước tính: {}", usd(cost))),
         None => {}
+    }
+    if data.searches_run > 0 && money.search_fee > 0.0 {
+        s.push_str(&format!(
+            "\n  phí tìm kiếm: {} lần × {}",
+            data.searches_run,
+            usd(money.search_fee)
+        ));
     }
     if data.model_tokens.len() > 1 || (cost > 0.0 && !data.model_tokens.is_empty()) {
         for (m, t) in &data.model_tokens {
@@ -533,6 +542,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
                 Money {
                     pricing: &cfg.pricing,
                     budget: policy.budget_usd,
+                    search_fee: cfg.search_fee_usd(),
                 },
             );
             if let Some(kv) = &cfg.kv {
@@ -624,7 +634,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     }
     if policy
         .budget_usd
-        .is_some_and(|b| data.cost_usd(&cfg.pricing) >= b)
+        .is_some_and(|b| data.total_cost_usd(&cfg.pricing, cfg.search_fee_usd()) >= b)
     {
         return tg.send(chat_id, "Bạn đã hết hạn mức chi phí tháng này.");
     }
@@ -635,9 +645,8 @@ fn handle(app: &App, chat_id: i64, text: &str) {
     // A question is waiting for a yes/no to "search the internet?"
     if let Some(p) = data.pending_search.take() {
         if let Some(yes) = parse_confirmation(text) {
-            let allowed = search_cap
-                .is_some_and(|cap| cap.is_none_or(|limit| data.search_used < limit))
-                && cfg.search_provider().is_some();
+            let allowed =
+                under_search_cap(search_cap, data.search_used) && cfg.search_provider().is_some();
             let note =
                 (yes && !allowed).then(|| search_limit_note(search_cap.flatten().unwrap_or(0)));
             return respond(
@@ -730,6 +739,14 @@ fn handle(app: &App, chat_id: i64, text: &str) {
             }
         }
     }
+    if !(cls.wants_search || forced_search)
+        && offers_search_tool(policy.auto_search, tier)
+        && cfg.search_provider().is_some()
+        && under_search_cap(search_cap, data.search_used)
+    {
+        // no gate for this person: the model gets the tool and decides whether to use it
+        search = true;
+    }
     let plan = Plan {
         text: text.to_string(),
         tier: tier.to_string(),
@@ -745,6 +762,19 @@ fn handle(app: &App, chat_id: i64, text: &str) {
 /// (`/search`) or has `auto_search` on.
 fn ask_before_search(forced_search: bool, auto_search: bool) -> bool {
     !(forced_search || auto_search)
+}
+
+/// People with `auto_search` get the search tool on every answer and the model itself decides
+/// whether to run it (a search only costs tokens when it runs). Small talk never needs it, and
+/// the deep tier keeps the classifier's gate so that it stays on its own model.
+fn offers_search_tool(auto_search: bool, tier: &str) -> bool {
+    auto_search && !matches!(tier, "casual" | "research")
+}
+
+/// True when searching is configured and the person has not used up their monthly searches.
+/// `cap`: None = search not configured, Some(None) = no limit, Some(Some(n)) = n per month.
+fn under_search_cap(cap: Option<Option<u32>>, used: u32) -> bool {
+    cap.is_some_and(|c| c.is_none_or(|limit| used < limit))
 }
 
 fn cloudflare_line(kv: &config::Kv) -> Result<String, String> {
@@ -874,6 +904,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
                 // only a search that really ran counts against the monthly limit
                 data.search_used += 1;
             }
+            data.searches_run += r.searches;
             if data.needs_compaction() {
                 compact(cfg, &mut data);
             }
@@ -1046,7 +1077,9 @@ fn user_stats(app: &App, chat_id: i64) -> serde_json::Value {
     serde_json::json!({
         "month": d.month, "used": d.used, "search_used": d.search_used,
         "tokens_in": d.tokens_in, "tokens_out": d.tokens_out, "model_tokens": d.model_tokens,
-        "cost_usd": d.cost_usd(&app.cfg.pricing), "tier_counts": d.tier_counts,
+        "searches_run": d.searches_run, "search_fee_usd": app.cfg.search_fee_usd(),
+        "cost_usd": d.total_cost_usd(&app.cfg.pricing, app.cfg.search_fee_usd()),
+        "tier_counts": d.tier_counts,
         "providers": split["providers"], "model_costs": split["model_costs"],
         "facts": d.facts.len(), "messages": d.messages.len(), "topics": d.topics.len(),
     })
@@ -1692,6 +1725,7 @@ mod tests {
         Money {
             pricing: Box::leak(Box::default()),
             budget: None,
+            search_fee: 0.0,
         }
     }
 
@@ -1712,6 +1746,22 @@ mod tests {
                 },
             ),
         ])
+    }
+
+    #[test]
+    fn usage_text_includes_the_search_fee_in_the_cost() {
+        let p = prices();
+        let mut d = UserData::default();
+        d.add_tokens("big", 1_000_000, 0); // $3 of tokens
+        d.searches_run = 4;
+        let money = Money {
+            pricing: &p,
+            budget: Some(10.0),
+            search_fee: 0.01,
+        };
+        let t = usage_text(&d, 0, None, None, money);
+        assert!(t.contains("Chi phí ước tính: $3.040/$10.00"), "{t}");
+        assert!(t.contains("phí tìm kiếm: 4 lần × $0.010"), "{t}");
     }
 
     #[test]
@@ -1834,6 +1884,7 @@ mod tests {
             Money {
                 pricing: &p,
                 budget: Some(10.0),
+                search_fee: 0.0,
             },
         );
         assert!(t.contains("Chi phí ước tính: $4.500/$10.00"), "{t}");
@@ -2002,8 +2053,9 @@ Nguồn:
         println!(
             "TEXT: {}
 SOURCES: {:?}
-SEARCHES: {}",
-            r.text, r.sources, r.searches
+SEARCHES: {}
+TOKENS in/out: {}/{}",
+            r.text, r.sources, r.searches, r.usage.input, r.usage.output
         );
         assert!(!r.text.is_empty());
         assert!(r.searches >= 1, "the model should have searched");
@@ -2109,6 +2161,23 @@ assistant: Chạy file palemoon, đó là trình khởi chạy chính: ./palemoo
 
     /// Made-up facts: 2 and 3 repeat (the older, 2, should go), 5 is outdated by 6, 7 and 10 are
     /// general knowledge, 8 is a one-off measurement. A good cleanup removes 2, 5, 7, 8 and 10.
+    #[test]
+    fn auto_search_offers_the_tool_except_for_small_talk_and_deep() {
+        assert!(offers_search_tool(true, "technical"));
+        assert!(offers_search_tool(true, "social"));
+        assert!(!offers_search_tool(true, "casual"));
+        assert!(!offers_search_tool(true, "research"));
+        assert!(!offers_search_tool(false, "technical"));
+    }
+
+    #[test]
+    fn search_cap_check_handles_unset_unlimited_and_used_up() {
+        assert!(!under_search_cap(None, 0));
+        assert!(under_search_cap(Some(None), 999));
+        assert!(under_search_cap(Some(Some(30)), 29));
+        assert!(!under_search_cap(Some(Some(30)), 30));
+    }
+
     #[test]
     fn search_is_confirmed_first_unless_forced_or_auto() {
         assert!(ask_before_search(false, false));

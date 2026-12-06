@@ -63,6 +63,10 @@ pub struct WebSearch {
     /// Searches per user per month; each one adds roughly 10k input tokens.
     #[serde(default = "default_search_limit")]
     pub monthly_limit: u32,
+    /// Dollars charged per search on top of the tokens (Anthropic: $10 per 1000 searches).
+    /// Omit for 0.01 with an "anthropic"-kind provider and 0 otherwise.
+    #[serde(default)]
+    pub usd_per_search: Option<f64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -268,6 +272,11 @@ impl Config {
                 Some(_) => {}
             }
         }
+        if let Some(fee) = cfg.web_search.as_ref().and_then(|w| w.usd_per_search) {
+            if !fee.is_finite() || fee < 0.0 {
+                return Err("web_search.usd_per_search phải là số từ 0 trở lên".to_string());
+            }
+        }
         if !cfg.tiers.contains_key(&cfg.fallback_tier) {
             return Err(format!(
                 "fallback_tier '{}' không có trong tiers",
@@ -382,6 +391,20 @@ impl Config {
         let ws = self.web_search.as_ref()?;
         let p = self.providers.get(&ws.provider).filter(|p| p.enabled)?;
         Some((p, ws.model.as_str(), ws.monthly_limit))
+    }
+
+    /// Dollars one search costs on top of its tokens: `web_search.usd_per_search`, else 0.01 for
+    /// Anthropic's search tool and 0 for any other provider (its fee is not known here).
+    pub fn search_fee_usd(&self) -> f64 {
+        let Some(ws) = &self.web_search else {
+            return 0.0;
+        };
+        ws.usd_per_search.unwrap_or_else(|| {
+            match self.providers.get(&ws.provider).map(|p| p.kind.as_str()) {
+                Some("anthropic") => 0.01,
+                _ => 0.0,
+            }
+        })
     }
 
     /// Backup classifiers, tried in order when the main classify call fails (e.g. the free
@@ -537,6 +560,32 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.search_provider().unwrap().2, 5);
+    }
+
+    #[test]
+    fn search_fee_defaults_by_provider_kind_and_can_be_set() {
+        let c = Config::parse(&sample("")).unwrap();
+        assert_eq!(c.search_fee_usd(), 0.0);
+        let c = Config::parse(&sample(r#""web_search":{"provider":"ds"},"#)).unwrap();
+        assert_eq!(
+            c.search_fee_usd(),
+            0.0,
+            "an openai-kind provider has no known fee"
+        );
+        let c = Config::parse(&sample(
+            r#""web_search":{"provider":"claude","model":"m"},"#,
+        ))
+        .unwrap();
+        assert_eq!(c.search_fee_usd(), 0.01);
+        let c = Config::parse(&sample(
+            r#""web_search":{"provider":"claude","model":"m","usd_per_search":0.02},"#,
+        ))
+        .unwrap();
+        assert_eq!(c.search_fee_usd(), 0.02);
+        assert!(Config::parse(&sample(
+            r#""web_search":{"provider":"claude","model":"m","usd_per_search":-1},"#
+        ))
+        .is_err());
     }
 
     #[test]

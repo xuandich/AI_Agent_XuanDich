@@ -167,6 +167,10 @@ pub struct UserData {
     /// Searches used this month (each costs a lot of tokens, so they are capped).
     #[serde(default)]
     pub search_used: u32,
+    /// Individual searches that really ran this month (a turn can run several); each one is
+    /// billed on top of its tokens.
+    #[serde(default)]
+    pub searches_run: u32,
     /// Tokens billed by the answering model this month (classifier and summaries not counted).
     #[serde(default)]
     pub tokens_in: u64,
@@ -402,6 +406,11 @@ impl UserData {
             + 0.0 // an empty sum is -0.0, which would print as "-0.000"
     }
 
+    /// Estimated dollars including the per-search fee (`search_fee` dollars for each search run).
+    pub fn total_cost_usd(&self, pricing: &HashMap<String, Price>, search_fee: f64) -> f64 {
+        self.cost_usd(pricing) + f64::from(self.searches_run) * search_fee
+    }
+
     pub fn tokens_total(&self) -> u64 {
         self.tokens_in + self.tokens_out
     }
@@ -493,6 +502,7 @@ impl UserData {
             self.month = m;
             self.used = 0;
             self.search_used = 0;
+            self.searches_run = 0;
             self.tokens_in = 0;
             self.tokens_out = 0;
             self.model_tokens.clear();
@@ -982,6 +992,27 @@ mod tests {
         d.month = "1999-01".into();
         d.roll_month(0);
         assert_eq!(d.search_used, 0);
+    }
+
+    #[test]
+    fn searches_add_their_fee_to_the_cost_and_reset_with_the_month() {
+        let prices = HashMap::from([(
+            "m".to_string(),
+            Price {
+                input: 1.0,
+                output: 5.0,
+            },
+        )]);
+        let mut d = UserData::default();
+        d.add_tokens("m", 1_000_000, 0); // $1 of tokens
+        d.searches_run = 3;
+        assert!((d.total_cost_usd(&prices, 0.01) - 1.03).abs() < 1e-9);
+        assert!((d.total_cost_usd(&prices, 0.0) - 1.0).abs() < 1e-9);
+        d.reset_conversation();
+        assert_eq!(d.searches_run, 3, "the bill survives /reset");
+        d.month = "1999-01".into();
+        d.roll_month(0);
+        assert_eq!(d.searches_run, 0);
     }
 
     #[test]
