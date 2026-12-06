@@ -409,7 +409,7 @@ fn users_json(ctx: &Ctx) -> Result<String, String> {
                 "chat_id": u.chat_id, "name": u.name, "enabled": u.enabled,
                 "monthly_quota": u.monthly_quota, "search_limit": u.search_limit,
                 "monthly_tokens": u.monthly_tokens, "monthly_budget_usd": u.monthly_budget_usd,
-                "allow_deep": u.allow_deep, "style": u.style,
+                "allow_deep": u.allow_deep, "auto_search": u.auto_search, "style": u.style,
             })
         })
         .collect();
@@ -419,7 +419,7 @@ fn users_json(ctx: &Ctx) -> Result<String, String> {
             rows.push(serde_json::json!({
                 "chat_id": id, "name": "", "enabled": true, "monthly_quota": null,
                 "search_limit": null, "monthly_tokens": null, "monthly_budget_usd": null,
-                "allow_deep": true, "style": null,
+                "allow_deep": true, "auto_search": false, "style": null,
             }));
         }
     }
@@ -807,7 +807,7 @@ mod tests {
         let c = ctx("saveusers");
         let h = hdr(Some("hunter2hunter2"), true);
         let body = r#"[{"chat_id":10,"name":"An","enabled":true,"monthly_quota":20,
-            "search_limit":null,"monthly_tokens":9000,"allow_deep":false},
+            "search_limit":null,"monthly_tokens":9000,"allow_deep":false,"auto_search":true},
             {"chat_id":11,"name":"Bình","enabled":false}]"#;
         let r = route(&c, "POST", "/api/users", &h, body.as_bytes());
         assert_eq!(r.status, 200, "{}", r.body);
@@ -816,8 +816,8 @@ mod tests {
         assert_eq!(cfg.allowed_ids(), vec![10]);
         let p = cfg.policy(10).unwrap();
         assert_eq!(
-            (p.quota, p.monthly_tokens, p.allow_deep),
-            (20, Some(9000), false)
+            (p.quota, p.monthly_tokens, p.allow_deep, p.auto_search),
+            (20, Some(9000), false, true)
         );
         assert!(cfg.policy(11).is_none() && cfg.policy(1).is_none());
         // secrets untouched by a users-only save

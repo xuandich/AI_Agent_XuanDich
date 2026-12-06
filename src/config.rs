@@ -99,6 +99,10 @@ pub struct UserCfg {
     /// false: no `/deep`, and the classifier's "research" tier is downgraded to "technical".
     #[serde(default = "yes")]
     pub allow_deep: bool,
+    /// true: search the internet without asking first when the classifier wants it (the
+    /// search caps still apply). Default false: ask "có/không" each time.
+    #[serde(default)]
+    pub auto_search: bool,
     /// Reply tone: "doi_thuong" (default), "tinh_cam" or "hai_huoc".
     #[serde(default)]
     pub style: Option<String>,
@@ -114,6 +118,8 @@ pub struct Policy {
     /// None = no dollar cap.
     pub budget_usd: Option<f64>,
     pub allow_deep: bool,
+    /// Search without asking first.
+    pub auto_search: bool,
     /// One of `STYLES`; "doi_thuong" when unset.
     pub style: String,
 }
@@ -340,6 +346,7 @@ impl Config {
                 monthly_tokens: u.monthly_tokens.filter(|&t| t != 0),
                 budget_usd: self.budget_of(u.monthly_budget_usd),
                 allow_deep: u.allow_deep,
+                auto_search: u.auto_search,
                 style: u.style.clone().unwrap_or_else(|| STYLES[0].to_string()),
             }),
             None => self.allowed_chat_ids.contains(&chat_id).then_some(Policy {
@@ -348,6 +355,7 @@ impl Config {
                 monthly_tokens: None,
                 budget_usd: self.budget_of(None),
                 allow_deep: true,
+                auto_search: false,
                 style: STYLES[0].to_string(),
             }),
         }
@@ -544,7 +552,7 @@ mod tests {
     #[test]
     fn users_override_defaults_and_can_be_disabled() {
         let extra = r#""monthly_quota":100,"users":[
-            {"chat_id":2,"name":"An","monthly_quota":10,"search_limit":0,"monthly_tokens":5000,"allow_deep":false},
+            {"chat_id":2,"name":"An","monthly_quota":10,"search_limit":0,"monthly_tokens":5000,"allow_deep":false,"auto_search":true},
             {"chat_id":3,"enabled":false},{"chat_id":4}],"#;
         let raw =
             sample(extra).replace(r#""allowed_chat_ids":[1]"#, r#""allowed_chat_ids":[1,2,3]"#);
@@ -563,6 +571,8 @@ mod tests {
             (10, Some(0), Some(5000), false)
         );
         assert!(c.policy(3).is_none());
+        assert!(!p1.auto_search && p2.auto_search);
+        assert!(!c.policy(4).unwrap().auto_search);
         let zero = raw.replace(
             r#"{"chat_id":4}"#,
             r#"{"chat_id":4,"monthly_quota":0,"monthly_tokens":0}"#,

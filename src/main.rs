@@ -711,8 +711,8 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         if let (Some(_), Some(cap)) = (cfg.search_provider(), search_cap) {
             if let Some(limit) = cap.filter(|l| data.search_used >= *l) {
                 note = Some(search_limit_note(limit));
-            } else if forced_search {
-                // the user asked for it explicitly
+            } else if !ask_before_search(forced_search, policy.auto_search) {
+                // asked for explicitly (/search) or this person turned the question off
                 search = true;
             } else {
                 // A search costs ~10k tokens: ask first, and keep the question until they answer.
@@ -739,6 +739,12 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         note,
     };
     respond(app, chat_id, data, plan)
+}
+
+/// A search costs ~10k tokens, so it is confirmed first unless the person asked for it
+/// (`/search`) or has `auto_search` on.
+fn ask_before_search(forced_search: bool, auto_search: bool) -> bool {
+    !(forced_search || auto_search)
 }
 
 fn cloudflare_line(kv: &config::Kv) -> Result<String, String> {
@@ -2103,6 +2109,14 @@ assistant: Chạy file palemoon, đó là trình khởi chạy chính: ./palemoo
 
     /// Made-up facts: 2 and 3 repeat (the older, 2, should go), 5 is outdated by 6, 7 and 10 are
     /// general knowledge, 8 is a one-off measurement. A good cleanup removes 2, 5, 7, 8 and 10.
+    #[test]
+    fn search_is_confirmed_first_unless_forced_or_auto() {
+        assert!(ask_before_search(false, false));
+        assert!(!ask_before_search(true, false));
+        assert!(!ask_before_search(false, true));
+        assert!(!ask_before_search(true, true));
+    }
+
     const LIVE_FACTS: [&str; 12] = [
         "Tên người dùng là Minh.",
         "Người dùng có một máy lọc không khí.",
