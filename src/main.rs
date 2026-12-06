@@ -809,6 +809,14 @@ fn usage_line(model: &str, u: llm::Usage) -> String {
     )
 }
 
+/// Footer suffix saying how many searches really ran; empty when none did.
+fn searched_suffix(searches: u32) -> String {
+    if searches == 0 {
+        return String::new();
+    }
+    format!(" · đã tìm {searches} lần")
+}
+
 /// Build the prompt for a decided question, call the model (with web search if the user agreed),
 /// send the answer and update the history.
 fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
@@ -892,6 +900,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
                 out.push_str(&format!("\n\n{n}"));
             }
             out.push_str(&usage_line(&r.model, r.usage));
+            out.push_str(&searched_suffix(r.searches));
             tg.send(chat_id, &out);
             if plan.search {
                 eprintln!(
@@ -1518,6 +1527,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn searched_suffix_only_when_a_search_ran() {
+        assert_eq!(searched_suffix(0), "");
+        assert_eq!(searched_suffix(2), " · đã tìm 2 lần");
     }
 
     #[test]
