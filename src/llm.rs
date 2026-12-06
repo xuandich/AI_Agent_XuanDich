@@ -2,10 +2,51 @@ use crate::config::Provider;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// A photo kept in memory only, already base64-encoded for the API. Never written to disk.
+#[derive(Clone)]
+pub struct Image {
+    media_type: String,
+    b64: String,
+}
+
+impl Image {
+    pub fn new(media_type: &str, bytes: &[u8]) -> Image {
+        Image {
+            media_type: media_type.into(),
+            b64: base64(bytes),
+        }
+    }
+}
+
+/// Standard base64 with padding (no crate needed for this).
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct Msg {
     pub role: String,
     pub content: String,
+    pub image: Option<Image>,
 }
 
 impl Msg {
@@ -13,7 +54,29 @@ impl Msg {
         Msg {
             role: role.into(),
             content: content.into(),
+            image: None,
         }
+    }
+
+    pub fn with_image(role: &str, content: &str, image: Option<Image>) -> Msg {
+        Msg {
+            image,
+            ..Msg::new(role, content)
+        }
+    }
+}
+
+/// Said in place of the photo to models that cannot see images.
+const NO_VISION_NOTE: &str = "[Người dùng gửi kèm một ảnh nhưng model này không xem được ảnh] ";
+
+/// Anthropic content: a plain string, or image + text blocks when the message has a photo.
+fn anthropic_content(m: &Msg) -> Value {
+    match &m.image {
+        None => json!(m.content),
+        Some(i) => json!([
+            {"type": "image", "source": {"type": "base64", "media_type": i.media_type, "data": i.b64}},
+            {"type": "text", "text": m.content},
+        ]),
     }
 }
 
@@ -81,7 +144,14 @@ fn openai(
     let url = format!("{}/chat/completions", p.base_url.trim_end_matches('/'));
     let m: Vec<Value> = msgs
         .iter()
-        .map(|m| json!({"role": m.role, "content": m.content}))
+        .map(|m| {
+            let note = if m.image.is_some() {
+                NO_VISION_NOTE
+            } else {
+                ""
+            };
+            json!({"role": m.role, "content": format!("{note}{}", m.content)})
+        })
         .collect();
     let body = json!({"model": model, "messages": m, "max_tokens": max_tokens});
     let v: Value = a
@@ -142,7 +212,7 @@ fn anthropic_body(model: &str, msgs: &[Msg], max_tokens: u32) -> Value {
     let m: Vec<Value> = msgs
         .iter()
         .filter(|m| m.role != "system")
-        .map(|m| json!({"role": m.role, "content": m.content}))
+        .map(|m| json!({"role": m.role, "content": anthropic_content(m)}))
         .collect();
     json!({"model": model, "max_tokens": max_tokens, "system": system.join("\n"), "messages": m})
 }
@@ -499,6 +569,28 @@ mod tests {
         assert!(!text.trim().is_empty());
     }
 
+    #[test]
+    #[ignore = "calls the real Anthropic API; TEST_IMAGE = path of a JPEG"]
+    fn live_claude_reads_a_photo() {
+        let path = std::env::var("TEST_IMAGE").expect("TEST_IMAGE");
+        let bytes = std::fs::read(path).expect("image file");
+        let cfg = crate::config::Config::load("config.json").expect("config.json");
+        let mut p = cfg
+            .providers
+            .get("claude")
+            .expect("provider claude")
+            .clone();
+        p.enabled = true;
+        let msgs = [Msg::with_image(
+            "user",
+            "Trong ảnh có hình gì, màu gì? Trả lời một câu.",
+            Some(Image::new("image/jpeg", &bytes)),
+        )];
+        let (text, u) = chat_usage(&p, "claude-haiku-5-5", &msgs, 2048, Some("low")).expect("call");
+        println!("REPLY: {text}\nTOKENS: {} vào + {} ra", u.input, u.output);
+        assert!(!text.trim().is_empty());
+    }
+
     use super::*;
 
     fn search_reply_json() -> Value {
@@ -658,6 +750,33 @@ mod tests {
         assert_eq!(retry_budget(10_000), Some(16_000));
         assert_eq!(retry_budget(16_000), None);
         assert_eq!(retry_budget(u32::MAX), None);
+    }
+
+    #[test]
+    fn base64_matches_the_standard_examples() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn a_photo_becomes_image_and_text_blocks_for_claude_only() {
+        let img = Image::new("image/jpeg", b"foo");
+        let msgs = [
+            Msg::new("system", "s"),
+            Msg::with_image("user", "ảnh gì đây?", Some(img)),
+        ];
+        let body = anthropic_body("m", &msgs, 100);
+        let c = &body["messages"][0]["content"];
+        assert_eq!(c[0]["type"], "image");
+        assert_eq!(c[0]["source"]["media_type"], "image/jpeg");
+        assert_eq!(c[0]["source"]["data"], "Zm9v");
+        assert_eq!(c[1]["text"], "ảnh gì đây?");
+        // a plain message stays a plain string
+        let plain = anthropic_body("m", &[Msg::new("user", "hi")], 100);
+        assert_eq!(plain["messages"][0]["content"], "hi");
     }
 
     #[test]

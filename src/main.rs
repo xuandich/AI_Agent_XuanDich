@@ -205,7 +205,7 @@ fn main() {
     let (fail_tx, fail_rx) = mpsc::channel::<i64>();
     // One worker thread per user: users never block each other, while each user's own
     // messages are still handled strictly in order.
-    let mut workers: HashMap<i64, mpsc::Sender<String>> = HashMap::new();
+    let mut workers: HashMap<i64, mpsc::Sender<Incoming>> = HashMap::new();
     let mut offset = app.store.load_offset();
 
     loop {
@@ -237,7 +237,11 @@ fn main() {
             let tx = workers
                 .entry(u.chat_id)
                 .or_insert_with(|| spawn_worker(app.clone(), u.chat_id));
-            if tx.send(u.text).is_err() {
+            let incoming = Incoming {
+                text: u.text,
+                photo: u.photo,
+            };
+            if tx.send(incoming).is_err() {
                 eprintln!("worker của {} đã dừng", u.chat_id);
             }
         }
@@ -249,14 +253,43 @@ fn main() {
     }
 }
 
-fn spawn_worker(app: Arc<App>, chat_id: i64) -> mpsc::Sender<String> {
-    let (tx, rx) = mpsc::channel::<String>();
+/// A message handed to a user's worker: text (or photo caption) and an optional photo file id.
+struct Incoming {
+    text: String,
+    photo: Option<String>,
+}
+
+fn spawn_worker(app: Arc<App>, chat_id: i64) -> mpsc::Sender<Incoming> {
+    let (tx, rx) = mpsc::channel::<Incoming>();
     std::thread::spawn(move || {
-        for text in rx {
-            handle(&app, chat_id, &text);
+        for m in rx {
+            handle(&app, chat_id, &m.text, m.photo.as_deref());
         }
     });
     tx
+}
+
+/// Asked in place of a caption when someone sends a photo with no text.
+const PHOTO_PROMPT: &str = "Hãy xem ảnh này và cho mình biết có gì trong ảnh.";
+
+/// Download the photo into memory for the model (never to disk); None if that fails.
+fn fetch_image(tg: &telegram::Telegram, chat_id: i64, file_id: &str) -> Option<llm::Image> {
+    match tg.download_photo(file_id) {
+        Ok(bytes) => Some(llm::Image::new("image/jpeg", &bytes)),
+        Err(e) => {
+            eprintln!("[{chat_id}] tải ảnh lỗi: {e}");
+            None
+        }
+    }
+}
+
+/// What the history keeps of a message: text only, a photo is marked but never stored.
+fn history_text(text: &str, has_image: bool) -> String {
+    if has_image {
+        format!("[ảnh] {text}")
+    } else {
+        text.to_string()
+    }
 }
 
 const HELP: &str = "Xin chào! Mình là bot trò chuyện AI. Cứ nhắn tin bình thường để hỏi đáp, nhờ giải thích hay phân tích.\n\
@@ -266,6 +299,7 @@ CÁCH DÙNG\n\
 • Mình nhớ cuộc trò chuyện theo từng chủ đề, nên bạn có thể hỏi tiếp mà không cần nhắc lại.\n\
 • Mình không gửi code trừ khi bạn yêu cầu rõ (ví dụ \"viết code…\", \"cho mình đoạn mã…\").\n\
 • Câu cần thông tin mới (tin tức, giá cả, thời tiết, \"hôm nay\"…): mình sẽ hỏi bạn có muốn tìm trên internet không. Trả lời \"có\" hoặc \"không\". Tìm kiếm tốn nhiều lượt dùng nên mỗi tháng có giới hạn.\n\
+• Gửi ảnh (kèm chữ hỏi nếu muốn) để mình xem và trả lời. Ảnh chỉ dùng cho câu đó, mình không lưu ảnh. Ảnh tốn nhiều token hơn chữ.\n\
 \n\
 CÁC LỆNH\n\
 /help – xem hướng dẫn này\n\
@@ -500,16 +534,22 @@ struct Plan {
     search: bool,
     /// Tell the user a search is starting; off when the model only has the tool and may not use it.
     announce_search: bool,
+    /// A photo the user sent with this question (kept in memory for this call only).
+    image: Option<llm::Image>,
     /// A line appended to the reply (e.g. the search limit was reached).
     note: Option<String>,
 }
 
-fn handle(app: &App, chat_id: i64, text: &str) {
+fn handle(app: &App, chat_id: i64, text: &str, photo: Option<&str>) {
     let (cfg, store, tg) = (&app.cfg, &app.store, &app.tg);
     // Config is fixed for the process lifetime, so a user disabled meanwhile is caught at poll.
     let Some(policy) = cfg.policy(chat_id) else {
         return;
     };
+    if photo.is_some() && !policy.allow_images {
+        return tg.send(chat_id, "Bạn không được phép gửi ảnh cho bot.");
+    }
+    let text = if text.is_empty() { PHOTO_PROMPT } else { text };
     let lock = app.user_lock(chat_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     // Rule: sync with KV before touching anything (help needs no data, so it always answers).
@@ -643,6 +683,11 @@ fn handle(app: &App, chat_id: i64, text: &str) {
 
     // Keeps the "typing…" indicator alive for the whole (possibly long) model call.
     let _typing = tg.typing_loop(chat_id);
+    let image = match photo.map(|id| fetch_image(tg, chat_id, id)) {
+        Some(None) => return tg.send(chat_id, "Mình không tải được ảnh, bạn gửi lại nhé."),
+        Some(img) => img,
+        None => None,
+    };
 
     // A question is waiting for a yes/no to "search the internet?"
     if let Some(p) = data.pending_search.take() {
@@ -662,6 +707,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
                     wants_code: p.wants_code,
                     search: yes && allowed,
                     announce_search: yes && allowed,
+                    image: None,
                     note,
                 },
             );
@@ -678,6 +724,11 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         topic: a.topic,
     });
     let mut cls = router::classify(cfg, text, prior.as_ref(), &hints);
+    if image.is_some() {
+        // a photo question is answered straight away: no "search?" question to keep around
+        cls.wants_search = false;
+        forced_search = false;
+    }
     if let Some(t) = forced_tier {
         // /deep overrides only the tier; the topic and code decisions still apply
         cls.tier = t.to_string();
@@ -758,6 +809,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         wants_code: cls.wants_code,
         search,
         announce_search,
+        image,
         note,
     };
     respond(app, chat_id, data, plan)
@@ -864,7 +916,8 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
         ));
     }
     msgs.extend(data.context());
-    msgs.push(Msg::new("user", text));
+    msgs.push(Msg::with_image("user", text, plan.image.clone()));
+    let stored = history_text(text, plan.image.is_some());
 
     let mut note = plan.note.clone();
     let max_tokens = cfg.max_tokens(tier);
@@ -910,7 +963,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
                 );
             }
             // history keeps the answer only, not the source list or the notes
-            data.push("user", text, tier, topic_id);
+            data.push("user", &stored, tier, topic_id);
             data.push("assistant", &reply, tier, topic_id);
             data.record_reply(tier);
             data.add_tokens(&r.model, r.usage.input, r.usage.output);
@@ -927,7 +980,7 @@ fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
         Err(e) => {
             eprintln!("LLM lỗi: {e}");
             // Keep the question in history so "thử lại đi" still has something to refer to.
-            data.push_failed(text, tier, topic_id);
+            data.push_failed(&stored, tier, topic_id);
             persist(app, chat_id, &data);
             tg.send(
                 chat_id,
@@ -1527,6 +1580,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn history_marks_a_photo_but_keeps_only_text() {
+        assert_eq!(history_text("đây là gì?", true), "[ảnh] đây là gì?");
+        assert_eq!(history_text("đây là gì?", false), "đây là gì?");
     }
 
     #[test]

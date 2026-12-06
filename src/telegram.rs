@@ -1,5 +1,6 @@
 use crate::format::{split_chunks, to_html};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +8,23 @@ use std::time::Duration;
 pub struct Update {
     pub id: i64,
     pub chat_id: i64,
+    /// The message text, or the caption of a photo.
     pub text: String,
+    /// Telegram file id of the biggest usable size of an attached photo.
+    pub photo: Option<String>,
+}
+
+/// Largest photo size Claude takes comfortably (the API limit is 5 MB per image).
+const MAX_PHOTO_BYTES: u64 = 4_000_000;
+
+/// Pick the biggest size of a `photo` array that is not over the byte limit.
+fn pick_photo(sizes: &Value) -> Option<String> {
+    sizes
+        .as_array()?
+        .iter()
+        .filter(|p| p["file_size"].as_u64().unwrap_or(0) <= MAX_PHOTO_BYTES)
+        .max_by_key(|p| p["width"].as_u64().unwrap_or(0) * p["height"].as_u64().unwrap_or(0))
+        .and_then(|p| p["file_id"].as_str().map(String::from))
 }
 
 #[derive(Clone)]
@@ -49,23 +66,58 @@ impl Telegram {
         for u in v["result"].as_array().cloned().unwrap_or_default() {
             let id = u["update_id"].as_i64().unwrap_or(0);
             let chat_id = u["message"]["chat"]["id"].as_i64();
-            let text = u["message"]["text"].as_str();
-            if let (Some(chat_id), Some(text)) = (chat_id, text) {
-                out.push(Update {
+            let photo = pick_photo(&u["message"]["photo"]);
+            let text = u["message"]["text"]
+                .as_str()
+                .or_else(|| u["message"]["caption"].as_str())
+                .unwrap_or("");
+            match chat_id {
+                Some(chat_id) if !text.is_empty() || photo.is_some() => out.push(Update {
                     id,
                     chat_id,
                     text: text.to_string(),
-                });
-            } else {
-                // still advance the offset for non-text updates
-                out.push(Update {
+                    photo,
+                }),
+                // still advance the offset for updates the bot cannot use
+                _ => out.push(Update {
                     id,
                     chat_id: 0,
                     text: String::new(),
-                });
+                    photo: None,
+                }),
             }
         }
         Ok(out)
+    }
+
+    /// Download a photo into memory (JPEG; Telegram re-encodes every `photo`). Nothing is
+    /// written to disk.
+    pub fn download_photo(&self, file_id: &str) -> Result<Vec<u8>, String> {
+        let v: Value = self
+            .agent
+            .get(&format!("{}/getFile", self.base))
+            .query("file_id", file_id)
+            .call()
+            .map_err(|e| self.redact(e))?
+            .into_json()
+            .map_err(|e| self.redact(e))?;
+        let path = v["result"]["file_path"]
+            .as_str()
+            .ok_or("Telegram không trả file_path")?;
+        let url = format!("https://api.telegram.org/file/bot{}/{path}", self.token);
+        let mut bytes = Vec::new();
+        self.agent
+            .get(&url)
+            .call()
+            .map_err(|e| self.redact(e))?
+            .into_reader()
+            .take(MAX_PHOTO_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| self.redact(e))?;
+        if bytes.len() as u64 > MAX_PHOTO_BYTES {
+            return Err("ảnh quá lớn".into());
+        }
+        Ok(bytes)
     }
 
     /// Send a reply: code blocks and bold are rendered via Telegram HTML; if Telegram rejects the
@@ -148,6 +200,18 @@ mod tests {
         let out = t.redact(msg);
         assert!(!out.contains("SECRET"));
         assert!(out.contains("bot<TOKEN>/getUpdates"));
+    }
+
+    #[test]
+    fn the_biggest_photo_size_under_the_limit_is_picked() {
+        let sizes = json!([
+            {"file_id":"s","width":90,"height":60,"file_size":2000},
+            {"file_id":"m","width":800,"height":600,"file_size":90000},
+            {"file_id":"huge","width":4000,"height":3000,"file_size":9000000},
+        ]);
+        assert_eq!(pick_photo(&sizes).as_deref(), Some("m"));
+        assert_eq!(pick_photo(&json!(null)), None);
+        assert_eq!(pick_photo(&json!([])), None);
     }
 
     #[test]
