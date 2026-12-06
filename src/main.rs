@@ -498,6 +498,8 @@ struct Plan {
     wants_code: bool,
     /// Give the model the web search tool (the user has agreed, or asked with /search).
     search: bool,
+    /// Tell the user a search is starting; off when the model only has the tool and may not use it.
+    announce_search: bool,
     /// A line appended to the reply (e.g. the search limit was reached).
     note: Option<String>,
 }
@@ -659,6 +661,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
                     topic: p.topic,
                     wants_code: p.wants_code,
                     search: yes && allowed,
+                    announce_search: yes && allowed,
                     note,
                 },
             );
@@ -739,6 +742,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
             }
         }
     }
+    let announce_search = search;
     if !(cls.wants_search || forced_search)
         && offers_search_tool(policy.auto_search, tier)
         && cfg.search_provider().is_some()
@@ -753,6 +757,7 @@ fn handle(app: &App, chat_id: i64, text: &str) {
         topic: topic_id,
         wants_code: cls.wants_code,
         search,
+        announce_search,
         note,
     };
     respond(app, chat_id, data, plan)
@@ -809,9 +814,9 @@ fn usage_line(model: &str, u: llm::Usage) -> String {
 fn respond(app: &App, chat_id: i64, mut data: UserData, plan: Plan) {
     let (cfg, tg) = (&app.cfg, &app.tg);
     let (tier, text, topic_id) = (plan.tier.as_str(), plan.text.as_str(), plan.topic);
-    if plan.search {
+    if plan.announce_search {
         tg.send(chat_id, "Đang tìm trên internet, có thể mất vài giây…");
-    } else if tier == "research" {
+    } else if tier == "research" && !plan.search {
         tg.send(chat_id, "Đang suy nghĩ kỹ, có thể mất tới khoảng một phút…");
     }
 
