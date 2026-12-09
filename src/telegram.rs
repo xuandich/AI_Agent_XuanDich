@@ -17,6 +17,17 @@ pub struct Update {
 /// Largest photo size Claude takes comfortably (the API limit is 5 MB per image).
 const MAX_PHOTO_BYTES: u64 = 4_000_000;
 
+/// How many times one `sendMessage` may be attempted, waiting 1s then 2s between tries. The wait
+/// is kept short on purpose: sends happen on the long-poll thread, which cannot fetch new updates
+/// while it waits.
+const SEND_ATTEMPTS: u32 = 3;
+
+/// Only a connection-level failure is worth repeating. A Telegram status (400 bad markup, 403
+/// blocked by the user, 429 rate limit) will not get better by sending the same message again.
+fn is_retryable(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Transport(_))
+}
+
 /// Pick the biggest size of a `photo` array that is not over the byte limit.
 fn pick_photo(sizes: &Value) -> Option<String> {
     sizes
@@ -125,15 +136,41 @@ impl Telegram {
     pub fn send(&self, chat_id: i64, text: &str) {
         // Telegram limit is 4096 chars per message; leave headroom
         for chunk in split_chunks(text, 3500) {
-            match self.send_message(chat_id, &to_html(&chunk), Some("HTML")) {
+            let chunk_text = chunk.to_string();
+            let chunk_html = to_html(&chunk);
+            match self.send_with_retry(chat_id, &chunk_html, Some("HTML")) {
                 Ok(()) => {}
                 Err(e) if matches!(*e, ureq::Error::Status(400, _)) => {
-                    if let Err(e) = self.send_message(chat_id, &chunk, None) {
+                    if let Err(e) = self.send_with_retry(chat_id, &chunk_text, None) {
                         eprintln!("sendMessage lỗi: {}", self.redact(e));
                     }
                 }
                 Err(e) => eprintln!("sendMessage lỗi: {}", self.redact(e)),
             }
+        }
+    }
+
+    /// `send_message` retried up to `SEND_ATTEMPTS` times for connection-level failures, which is
+    /// what the router's flaky TLS gives. A message can still be delivered twice when the failure
+    /// happens after Telegram accepted it (a timeout while reading the response), since
+    /// `sendMessage` has no idempotency key.
+    fn send_with_retry(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+    ) -> Result<(), Box<ureq::Error>> {
+        let mut attempt = 0;
+        loop {
+            let e = match self.send_message(chat_id, text, parse_mode) {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            attempt += 1;
+            if attempt >= SEND_ATTEMPTS || !is_retryable(&e) {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_secs(attempt as u64));
         }
     }
 
@@ -212,6 +249,79 @@ mod tests {
         assert_eq!(pick_photo(&sizes).as_deref(), Some("m"));
         assert_eq!(pick_photo(&json!(null)), None);
         assert_eq!(pick_photo(&json!([])), None);
+    }
+
+    fn with_base(base: &str) -> Telegram {
+        Telegram {
+            base: base.to_string(),
+            token: "T".into(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(5))
+                .build(),
+        }
+    }
+
+    /// Serve on a local port and count requests. `reply` is sent back once the full request has
+    /// been read, or the connection is dropped unanswered when it is `None` (what a broken TLS
+    /// link looks like to ureq: a Transport error).
+    fn serve(reply: Option<&'static str>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::AtomicUsize;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                if let Some(reply) = reply {
+                    read_request(&mut stream);
+                    let _ = std::io::Write::write_all(&mut stream, reply.as_bytes());
+                }
+            }
+        });
+        (base, hits)
+    }
+
+    /// Read one HTTP request fully (head, then `Content-Length` bytes) so the reply cannot race
+    /// with the client still writing the body.
+    fn read_request(stream: &mut std::net::TcpStream) {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+            let body = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + body {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_is_retried_but_a_status_is_not() {
+        let (base, hits) = serve(None);
+        with_base(&base).send(1, "xin chào");
+        assert_eq!(hits.load(Ordering::SeqCst), SEND_ATTEMPTS as usize);
+
+        // 403 (the user blocked the bot) is final: repeating it cannot help
+        let (base, hits) = serve(Some("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"));
+        with_base(&base).send(1, "xin chào");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
